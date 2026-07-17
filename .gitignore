@@ -1,0 +1,14 @@
+venv/
+__pycache__/
+*.pyc
+
+node_modules/
+dist/
+.env
+
+engine/engine
+*.o
+
+.DS_Store
+
+db/pgdata/
