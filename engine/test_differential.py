@@ -6,14 +6,16 @@ and all injected anomaly types.
 
   cd engine && python -m pytest -q test_differential.py
 
-Builds ./replay with $CXX (default c++) into a temp dir if REPLAY_BIN is
-not set.
+Uses $REPLAY_BIN if set; otherwise configures and builds the `replay`
+target with CMake into engine/build (the parser needs nlohmann/json, which
+CMake fetches). The cmake binary is $CMAKE, else `cmake` on PATH, else the
+repo's .venv/bin/cmake.
 """
 import json
 import os
 import subprocess
 import sys
-import tempfile
+import shutil
 
 import pytest
 
@@ -24,15 +26,23 @@ import market_sim  # noqa: E402
 LABEL_KEYS = ("label", "anomaly_type", "event")
 
 
+def _cmake():
+    venv = os.path.join(HERE, "..", ".venv", "bin", "cmake")
+    return os.getenv("CMAKE") or shutil.which("cmake") or venv
+
+
 @pytest.fixture(scope="module")
 def replay_bin():
     if os.getenv("REPLAY_BIN"):
         return os.environ["REPLAY_BIN"]
-    out = os.path.join(tempfile.mkdtemp(), "replay")
-    cxx = os.getenv("CXX", "c++")
-    subprocess.run([cxx, "-std=c++17", "-O2", "-I", HERE, os.path.join(HERE, "replay.cpp"),
-                    "-o", out], check=True)
-    return out
+    build = os.path.join(HERE, "build")
+    cmake = _cmake()
+    if not os.path.exists(os.path.join(build, "CMakeCache.txt")):
+        subprocess.run([cmake, "-S", HERE, "-B", build, "-DCMAKE_BUILD_TYPE=Release"],
+                       check=True, capture_output=True)
+    subprocess.run([cmake, "--build", build, "--target", "replay", "-j", "4"],
+                   check=True, capture_output=True)
+    return os.path.join(build, "replay")
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])

@@ -20,7 +20,7 @@ REDIS_PORT="${REDIS_PORT:-6390}"
 PG_PORT="${PG_PORT:-5440}"
 WS_PORT="${WS_PORT:-8799}"
 PY="${PY:-$ROOT/.venv/bin/python}"
-CXX="${CXX:-c++}"
+CMAKE="${CMAKE:-$(command -v cmake || echo "$ROOT/.venv/bin/cmake")}"
 
 PIDS=()
 cleanup() {
@@ -42,7 +42,9 @@ createdb -h 127.0.0.1 -p "$PG_PORT" -U finstream finstream
 psql -h 127.0.0.1 -p "$PG_PORT" -U finstream -d finstream -q -f "$ROOT/db/init.sql"
 
 echo "[e2e] building engine"
-"$CXX" -std=c++17 -O2 -pthread "$ROOT/engine/main.cpp" -o "$WORK/engine"
+"$CMAKE" -S "$ROOT/engine" -B "$ROOT/engine/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
+"$CMAKE" --build "$ROOT/engine/build" --target engine -j 4 >/dev/null
+cp "$ROOT/engine/build/engine" "$WORK/engine"
 
 export REDIS_HOST=127.0.0.1 REDIS_PORT
 "$WORK/engine" >"$WORK/engine.log" 2>&1 & PIDS+=($!)

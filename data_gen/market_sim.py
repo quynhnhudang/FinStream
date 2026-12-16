@@ -47,6 +47,9 @@ WASHERS = range(64, 67)
 
 SECONDS_PER_YEAR = 252 * 6.5 * 3600
 
+# engine/OrderBook.h default price range, in ticks ($0.01 .. $2000.00)
+MIN_TICK, MAX_TICK = 1, 200_000
+
 
 def to_ticks(price):
     """Price -> integer cents, rounded exactly like engine/Protocol.h does
@@ -273,8 +276,10 @@ class ReferenceBook:
     def submit(self, order_id, side, price_ticks, qty, trader=0):
         """-> (result, fills). result: {"reject", "filled", "resting"};
         fills: (resting_id, incoming_id, price, qty, resting_trader)."""
-        if qty <= 0 or price_ticks <= 0:
+        if qty <= 0 or order_id <= 0:
             return {"reject": "invalid_order"}, []
+        if not MIN_TICK <= price_ticks <= MAX_TICK:
+            return {"reject": "price_out_of_range"}, []
         if order_id in self.index:
             return {"reject": "duplicate_id"}, []
         s = 0 if side == "buy" else 1
@@ -318,6 +323,8 @@ class ReferenceBook:
             return {"reject": "unknown_order"}, []
         if price_ticks <= 0:
             return {"reject": "invalid_order"}, []
+        if not MIN_TICK <= price_ticks <= MAX_TICK:
+            return {"reject": "price_out_of_range"}, []
         trader, side = entry[2], ("buy", "sell")[entry[3]]
         if qty == 0:
             snap = self.cancel(order_id)
@@ -341,6 +348,7 @@ class MatchingEngine:
 
     def __init__(self):
         self.books = {}
+        self.seq = 0   # engine-wide event sequence, +1 per event (like Engine.h)
 
     def book(self, symbol):
         b = self.books.get(symbol)
@@ -357,6 +365,13 @@ class MatchingEngine:
                 for rid, iid, px, q, rtrader in fills]
 
     def process(self, m, ts):
+        events = self._process(m, ts)
+        for e in events:
+            self.seq += 1
+            e["seq"] = self.seq
+        return events
+
+    def _process(self, m, ts):
         sym, oid, trader = m["symbol"], m["id"], m.get("trader", 0)
         book = self.book(sym)
         kind = m.get("type", "new")

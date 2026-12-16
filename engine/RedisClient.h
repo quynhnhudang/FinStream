@@ -1,15 +1,21 @@
 #pragma once
-#include <string>
-#include <sstream>
-#include <stdexcept>
 #include <cstring>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unistd.h>
 #include <arpa/inet.h>
-#include <sys/socket.h>
 #include <netdb.h>
+#include <sys/socket.h>
+#include <netinet/tcp.h>
 
-// Talks RESP directly over a TCP socket -- just enough to PUBLISH and
-// SUBSCRIBE, so we don't need to link hiredis for two commands.
+// Talks RESP directly over a TCP socket -- just enough for PUBLISH /
+// SUBSCRIBE (and, via command(), the handful of stream commands the engine
+// needs), so we don't need to link hiredis.
+//
+// Publishing is pipelined: appendPublish() queues commands in a reusable
+// buffer, flush() writes them in one go and then consumes one reply per
+// queued command. Steady state allocates nothing.
 class RedisClient {
 public:
     RedisClient(const std::string& host, int port) {
@@ -22,85 +28,116 @@ public:
         fd_ = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
         if (fd_ < 0 || connect(fd_, res->ai_addr, res->ai_addrlen) != 0) {
             freeaddrinfo(res);
+            if (fd_ >= 0) close(fd_);
             throw std::runtime_error("RedisClient: connect failed to " + host + ":" + portStr);
         }
         freeaddrinfo(res);
+        int one = 1;
+        setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        out_.reserve(1 << 16);
     }
-
+    RedisClient(const RedisClient&) = delete;
+    RedisClient& operator=(const RedisClient&) = delete;
     ~RedisClient() { if (fd_ >= 0) close(fd_); }
 
-    void publish(const std::string& channel, const std::string& message) {
-        std::ostringstream cmd;
-        cmd << "*3\r\n$7\r\nPUBLISH\r\n"
-            << "$" << channel.size() << "\r\n" << channel << "\r\n"
-            << "$" << message.size() << "\r\n" << message << "\r\n";
-        sendAll(cmd.str());
-        readLine(); // ":N\r\n" subscriber count, don't care
+    // --- pipelined publish ---
+    void appendPublish(std::string_view channel, std::string_view message) {
+        appendArrayHeader(3);
+        appendBulk("PUBLISH");
+        appendBulk(channel);
+        appendBulk(message);
+        ++pending_;
+    }
+    size_t pending() const { return pending_; }
+    size_t bufferedBytes() const { return out_.size(); }
+    void flush() {
+        if (out_.empty()) return;
+        sendAll(out_.data(), out_.size());
+        out_.clear();
+        for (; pending_ > 0; --pending_) expectInteger();
+    }
+    void publish(std::string_view channel, std::string_view message) {
+        appendPublish(channel, message);
+        flush();
     }
 
+    // --- pub/sub ---
     void subscribe(const std::string& channel) {
-        std::ostringstream cmd;
-        cmd << "*2\r\n$9\r\nSUBSCRIBE\r\n"
-            << "$" << channel.size() << "\r\n" << channel << "\r\n";
-        sendAll(cmd.str());
-
-        // confirmation is a 3-element array: *3 / $9 subscribe / $n channel / :1
-        // -- have to consume all of it or the next readMessage() desyncs.
+        appendArrayHeader(2);
+        appendBulk("SUBSCRIBE");
+        appendBulk(channel);
+        sendAll(out_.data(), out_.size());
+        out_.clear();
+        // confirmation: *3 / $9 subscribe / $n channel / :1
         readLine();
         skipBulkString();
         skipBulkString();
         readLine();
     }
 
+    // Blocks until the next pub/sub message; returns its payload.
     std::string readMessage() {
         // *3 / $7 message / $n channel / $n payload
         readLine();
         skipBulkString();
         skipBulkString();
-        std::string lenLine = readLine();
-        int len = std::stoi(lenLine.substr(1));
-        std::string payload = readExact(len);
-        readLine();
-        return payload;
+        return readBulk();
     }
 
 private:
     int fd_ = -1;
     std::string recvBuf_;
+    size_t recvPos_ = 0;
+    std::string out_;
+    size_t pending_ = 0;
 
-    void sendAll(const std::string& data) {
+    void appendArrayHeader(size_t n) { out_ += '*'; out_ += std::to_string(n); out_ += "\r\n"; }
+    void appendBulk(std::string_view s) {
+        out_ += '$'; out_ += std::to_string(s.size()); out_ += "\r\n";
+        out_.append(s.data(), s.size()); out_ += "\r\n";
+    }
+
+    void sendAll(const char* data, size_t len) {
         size_t sent = 0;
-        while (sent < data.size()) {
-            ssize_t n = send(fd_, data.data() + sent, data.size() - sent, 0);
+        while (sent < len) {
+            ssize_t n = send(fd_, data + sent, len - sent, 0);
             if (n <= 0) throw std::runtime_error("RedisClient: send failed");
             sent += static_cast<size_t>(n);
         }
     }
 
     void fillBuf() {
-        char tmp[4096];
+        if (recvPos_ > 0 && recvPos_ == recvBuf_.size()) { recvBuf_.clear(); recvPos_ = 0; }
+        else if (recvPos_ > (1 << 16)) { recvBuf_.erase(0, recvPos_); recvPos_ = 0; }
+        char tmp[16384];
         ssize_t n = recv(fd_, tmp, sizeof(tmp), 0);
         if (n <= 0) throw std::runtime_error("RedisClient: connection closed");
-        recvBuf_.append(tmp, n);
+        recvBuf_.append(tmp, static_cast<size_t>(n));
     }
 
-    std::string readLine() {
+    std::string_view readLineView() {
         size_t pos;
-        while ((pos = recvBuf_.find("\r\n")) == std::string::npos) fillBuf();
-        std::string line = recvBuf_.substr(0, pos);
-        recvBuf_.erase(0, pos + 2);
+        while ((pos = recvBuf_.find("\r\n", recvPos_)) == std::string::npos) fillBuf();
+        std::string_view line(recvBuf_.data() + recvPos_, pos - recvPos_);
+        recvPos_ = pos + 2;
         return line;
     }
+    std::string readLine() { return std::string(readLineView()); }
 
-    std::string readExact(size_t n) {
-        while (recvBuf_.size() < n) fillBuf();
-        std::string out = recvBuf_.substr(0, n);
-        recvBuf_.erase(0, n);
+    void expectInteger() {
+        std::string_view l = readLineView();
+        if (l.empty() || l[0] == '-') throw std::runtime_error("RedisClient: error reply " + std::string(l));
+    }
+
+    std::string readBulk() {
+        std::string len = readLine();          // $n
+        if (len.size() < 2 || len[0] != '$') throw std::runtime_error("RedisClient: expected bulk string");
+        long n = std::stol(len.substr(1));
+        if (n < 0) return {};
+        while (recvBuf_.size() - recvPos_ < size_t(n) + 2) fillBuf();
+        std::string out = recvBuf_.substr(recvPos_, size_t(n));
+        recvPos_ += size_t(n) + 2;
         return out;
     }
-
-    void skipBulkString() {
-        readLine(); // $len
-        readLine(); // data
-    }
+    void skipBulkString() { readBulk(); }
 };

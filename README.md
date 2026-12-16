@@ -6,9 +6,10 @@ for the plumbing (Redis + Postgres).
 
 ```
  data_gen (Python)          engine (C++)              ml_service (Python)          frontend (React)
- jump-diffusion price   →   SPSC queue + pool     →    feature extraction    →     candlesticks
- path -> order flow          + price-time              + robust scaler             + MSE/threshold strip
- (market_sim.py)             priority matching         + trained autoencoder       + anomaly feed
+ jump-diffusion price   →   ingest → match →      →    feature extraction    →     candlesticks
+ path -> order flow          publish threads           + robust scaler             + MSE/threshold strip
+ (market_sim.py)             (SPSC queues), flat       + trained autoencoder       + anomaly feed
+                             price-time book
     │                             │                    + EMA threshold                  ▲
     └──────────► Redis "orders" ──┘                          │                          │
           new/cancel/modify      Redis "trades" ◄────────────┤                          │
@@ -23,35 +24,63 @@ Orders (`orders` channel). `type` defaults to `new` and `trader` to 0;
 for `modify`, `quantity` is the new *open* quantity:
 ```json
 {"type":"new",   "id":1, "symbol":"AAPL", "side":"buy", "price":"150.25", "quantity":10, "trader":7}
-{"type":"cancel","id":1, "symbol":"AAPL", "trader":7}
+{"type":"cancel","seq":43,"id":1, "symbol":"AAPL", "trader":7}
 {"type":"modify","id":1, "symbol":"AAPL", "price":"150.20", "quantity":5, "trader":7}
 ```
 Engine output. Trades go on `trades`, everything else on `order_events`.
 Per message the order is: new → `ack`, trades…; modify → `modify`,
 trades…; cancel → `cancel`; anything invalid → `reject`
-(`unknown_order`, `duplicate_id`, `invalid_order`, `pool_exhausted`):
+(`unknown_order`, `duplicate_id`, `invalid_order`, `pool_exhausted`,
+`price_out_of_range`). Every event carries `seq`, which increases by
+exactly 1 per event the engine emits, across both channels. A consumer can
+use it to detect gaps and drop duplicates:
 ```json
-{"type":"trade","symbol":"AAPL","price":150.25,"quantity":4,"resting_order_id":1,"incoming_order_id":2,
+{"type":"trade","seq":42,"symbol":"AAPL","price":150.25,"quantity":4,"resting_order_id":1,"incoming_order_id":2,
  "resting_trader":7,"incoming_trader":9,"side":"buy","timestamp":1700000000000}
-{"type":"ack","id":2,"symbol":"AAPL","trader":9,"side":"buy","price":150.25,"quantity":4,"timestamp":...}
-{"type":"cancel","id":1,"symbol":"AAPL","trader":7,"side":"sell","remaining":6,"timestamp":...}
-{"type":"modify","id":1,"symbol":"AAPL","trader":7,"side":"sell","price":150.30,"quantity":6,"priority_kept":false,"timestamp":...}
-{"type":"reject","id":5,"symbol":"AAPL","reason":"unknown_order","timestamp":...}
+{"type":"ack","seq":41,"id":2,"symbol":"AAPL","trader":9,"side":"buy","price":150.25,"quantity":4,"timestamp":...}
+{"type":"cancel","seq":43,"id":1,"symbol":"AAPL","trader":7,"side":"sell","remaining":6,"timestamp":...}
+{"type":"modify","seq":44,"id":1,"symbol":"AAPL","trader":7,"side":"sell","price":150.30,"quantity":6,"priority_kept":false,"timestamp":...}
+{"type":"reject","seq":45,"id":5,"symbol":"AAPL","reason":"unknown_order","timestamp":...}
 ```
 Modify keeps time priority only when the price is unchanged and the
 quantity doesn't increase. Otherwise the order is re-entered at the back of
 its new level, and may match immediately.
 
+Parsing is strict. A message must be exactly one JSON object; `id` must be
+a positive integer; `price` must be > 0 and on the $0.01 grid (a string such
+as `"150.25"`, or a JSON number); `symbol` is 1–15 characters from
+`[A-Za-z0-9._-]`. Anything else is dropped and counted as `malformed` in
+the engine's log (it has no id to reject). Prices outside
+`ENGINE_MIN_PRICE`..`ENGINE_MAX_PRICE` (defaults 0.01 and 2000.00) are
+rejected with `price_out_of_range`.
+
 ## Layout
 
-- `engine/` — C++ matching engine.
-  - `OrderBook.h` — price-time priority book with cancel/modify (an id → order
-    index), trader ids, and reject-instead-of-crash on pool exhaustion.
+- `engine/` — C++17 matching engine, built with CMake (`CMakeLists.txt`
+  fetches nlohmann/json).
+  - `OrderBook.h` — price-time priority book. Price levels sit in a flat
+    per-tick array with occupancy bitmaps, so best bid/ask is O(1) and the
+    next level is found with a bit scan. Orders are pooled and kept in
+    intrusive FIFO lists, with an open-addressing id index for
+    cancel/modify. When the pool is exhausted the order is rejected instead
+    of crashing.
   - `Engine.h` — transport-independent core: one book per symbol, message →
-    events. `Protocol.h` — wire parsing/serialization.
-  - `main.cpp` — Redis process. `replay.cpp` — the same engine over
-    stdin/stdout (JSON lines), used for differential testing.
-  - `SPSCQueue.h`, `MemoryPool.h`, `RedisClient.h` (raw RESP over TCP).
+    events, `seq` numbering. It reuses one fill buffer, so the matching
+    path doesn't allocate in steady state (a symbol's book is allocated
+    once, when the symbol is first seen).
+  - `Protocol.h` — strict parsing (nlohmann/json SAX handler into a
+    fixed-size `InMsg`) and serialization. `OutEvent.h` — fixed-size event
+    record passed from the matching thread to the publisher.
+  - `main.cpp` — Redis process with three threads: ingest (SUBSCRIBE +
+    parse), matching, and publish (pipelined PUBLISH), connected by SPSC
+    queues. Logs stats every 5s. `replay.cpp` — the same parser + engine
+    over stdin/stdout (JSON lines), used for differential testing and
+    end-to-end timing.
+  - `SPSCQueue.h`, `MemoryPool.h`, `RedisClient.h` (raw RESP over TCP,
+    pipelining).
+  - `bench/` — order-book and parser benchmarks, plus the old `std::map`
+    book kept as a baseline. `fuzz/` — protocol fuzzer with a DOM-parser
+    oracle.
 - `data_gen/` — `market_sim.py` is the single source of simulated order flow.
   Jump-diffusion fair value; 20 market makers who rest, cancel and reprice;
   40 takers; labeled anomaly injection (fat-finger, off-market, flash-crash,
@@ -183,8 +212,9 @@ Without Docker (macOS/Linux):
 redis-server --daemonize yes --port 6379
 # create a `finstream` db, run db/init.sql against it
 
-cd engine && c++ -std=c++17 -O2 -pthread main.cpp -o engine
-REDIS_HOST=127.0.0.1 REDIS_PORT=6379 ./engine
+cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release   # needs CMake >= 3.20 + network (fetches nlohmann/json)
+cmake --build engine/build -j
+REDIS_HOST=127.0.0.1 REDIS_PORT=6379 ./engine/build/engine     # optional: ENGINE_MIN_PRICE / ENGINE_MAX_PRICE
 
 cd ml_service
 REDIS_HOST=127.0.0.1 REDIS_PORT=6379 WS_PORT=8765 \
@@ -217,11 +247,34 @@ flags ~8% of trades while only ~0.5% are anomalous.
 ## Tests
 
 ```bash
-cd engine && c++ -std=c++17 -O2 -pthread test_orderbook.cpp -o /tmp/test_orderbook && /tmp/test_orderbook
-cd engine && ../.venv/bin/python -m pytest -q test_differential.py   # C++ engine == Python mirror
+cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release && cmake --build engine/build -j
+(cd engine/build && ctest --output-on-failure)   # book unit + randomized differential vs naive book,
+                                                 # SPSC stress, 300k-input protocol fuzz
+.venv/bin/python -m pytest -q engine/test_differential.py   # C++ engine == Python mirror, event for event
+REDIS_PORT=6390 ./engine/build/test_redis_client            # needs a live redis on that port
 cd ml_service && ../.venv/bin/python -m pytest -q
 cd frontend && npm install && npx vitest run
 ```
+
+Sanitizers: configure with `-DFINSTREAM_SANITIZE=address,undefined` or
+`-DFINSTREAM_SANITIZE=thread`. On macOS 26 with Apple clang 17, ASan and
+TSan don't work natively (ASan hangs at startup, TSan segfaults, even on an
+empty program), so they were run in a `gcc:13-bookworm` Linux container.
+See [docs/benchmarks.md](docs/benchmarks.md#sanitizers) for the commands
+and results.
+
+## Performance
+
+Measured on an Apple M5 laptop. Commands, per-run spread and caveats are in
+[docs/benchmarks.md](docs/benchmarks.md):
+
+- Order book only, 5M mixed new/cancel/modify ops: **~88M ops/s** (~11 ns/op),
+  vs ~22M ops/s for the previous `std::map` book (≈4×, identical fills).
+- Parser: ~520 ns/message (nlohmann SAX), vs ~700 ns for the old hand-rolled
+  scanner and ~1100 ns for nlohmann's DOM API.
+- Replay (parse + match + serialize, one thread, 530k orders): ~900k
+  orders/s, vs ~320k before.
+- Not measured: the networked engine's throughput through Redis.
 
 ## Limitations
 
@@ -244,5 +297,12 @@ cd frontend && npm install && npx vitest run
   are rejected with `pool_exhausted`. The engine no longer crashes, but those
   orders are dropped.
 - Engine has no persistence: the order book starts flat on restart.
-- Docker Compose has not been run through a Docker daemon in this change.
-  The local pipeline was verified with `scripts/e2e_local.sh`.
+- The price grid is fixed per process (`ENGINE_MIN_PRICE`..`ENGINE_MAX_PRICE`,
+  one 24-byte level per cent per side). At the defaults that is about
+  9.6 MB of levels plus a 4 MB order pool per symbol, allocated when the
+  symbol is first seen. Orders outside the range are rejected, not queued.
+- Malformed messages are dropped (counted in the log), not answered with a
+  reject: without a parsed id there is nothing to address the reject to.
+- Docker Compose as a whole has not been run in this change. The engine
+  image was built with `docker build`, and the local pipeline was verified
+  with `scripts/e2e_local.sh`.

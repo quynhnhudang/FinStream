@@ -1,12 +1,19 @@
-// Redis-facing engine process: SUBSCRIBE "orders" -> Engine -> PUBLISH
-// "trades" / "order_events". All matching logic lives in Engine.h.
+// Redis-facing engine process. Three threads, two SPSC queues:
+//
+//   ingest:    SUBSCRIBE "orders" -> parse JSON -> InMsg  --SPSC-->
+//   matching:  Engine::process (no allocation, no I/O)    --SPSC--> OutEvent
+//   publisher: OutEvent -> JSON -> pipelined PUBLISH "trades" / "order_events"
+//
+// All matching logic lives in Engine.h.
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include "Engine.h"
-#include "MemoryPool.h"
+#include "OutEvent.h"
 #include "Protocol.h"
 #include "RedisClient.h"
 #include "SPSCQueue.h"
@@ -18,61 +25,79 @@ uint64_t wallMs() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-struct RedisSink {
-    RedisClient& pub;
-    void ack(const InMsg& m, uint64_t ts) { pub.publish("order_events", protocol::ackJson(m, ts)); }
-    void trade(const char* sym, const Fill& f, uint64_t ts) { pub.publish("trades", protocol::tradeJson(sym, f, ts)); }
-    void cancelled(const InMsg& m, const OrderResult& r, uint64_t ts) { pub.publish("order_events", protocol::cancelJson(m, r, ts)); }
-    void modified(const InMsg& m, const OrderResult& r, uint64_t ts) { pub.publish("order_events", protocol::modifyJson(m, r, ts)); }
-    void rejected(const InMsg& m, Reject why, uint64_t ts) { pub.publish("order_events", protocol::rejectJson(m, why, ts)); }
-};
+uint64_t envTicks(const char* name, uint64_t dflt) {
+    const char* v = std::getenv(name);
+    if (!v) return dflt;
+    auto t = protocol::decimalToTicks(v);
+    if (!t || *t == 0) { std::cerr << "[engine] bad " << name << "=" << v << "\n"; std::exit(2); }
+    return *t;
+}
+
+using InQueue = SPSCQueue<InMsg, 1 << 14>;
+using OutQueue = SPSCQueue<OutEvent, 1 << 15>;
 
 }  // namespace
 
 int main() {
     std::string redisHost = std::getenv("REDIS_HOST") ? std::getenv("REDIS_HOST") : "127.0.0.1";
     int redisPort = std::getenv("REDIS_PORT") ? std::stoi(std::getenv("REDIS_PORT")) : 6379;
+    // Price band of the flat order book arrays; orders outside it are rejected.
+    uint64_t minTick = envTicks("ENGINE_MIN_PRICE", OrderBook::kDefaultMinTick);
+    uint64_t maxTick = envTicks("ENGINE_MAX_PRICE", OrderBook::kDefaultMaxTick);
 
-    std::cerr << "[engine] connecting to redis at " << redisHost << ":" << redisPort << "\n";
+    std::cerr << "[engine] connecting to redis at " << redisHost << ":" << redisPort
+              << ", price band " << protocol::price(minTick) << "-" << protocol::price(maxTick) << "\n";
 
     RedisClient subClient(redisHost, redisPort);
     RedisClient pubClient(redisHost, redisPort);
     subClient.subscribe("orders");
 
-    SPSCQueue<std::string, 1 << 14> ingestQueue;
+    auto inQ = std::make_unique<InQueue>();     // heap: too big for the stack
+    auto outQ = std::make_unique<OutQueue>();
+    std::atomic<uint64_t> malformed{0};
 
-    // network thread: reads redis pubsub, hands raw payloads to the queue
-    std::thread ingestThread([&]() {
+    std::thread ingest([&]() {
         while (true) {
             std::string payload = subClient.readMessage();
-            while (!ingestQueue.push(payload)) std::this_thread::yield();
+            auto msg = protocol::parse(payload);
+            if (!msg) { malformed.fetch_add(1, std::memory_order_relaxed); continue; }
+            while (!inQ->push(*msg)) std::this_thread::yield();
         }
     });
 
-    Engine engine;
-    RedisSink sink{pubClient};
-    uint64_t malformed = 0;
+    std::thread publisher([&]() {
+        while (true) {
+            auto ev = outQ->pop();
+            if (!ev) {
+                pubClient.flush();   // nothing queued: push out what we have
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                continue;
+            }
+            pubClient.appendPublish(ev->isTrade() ? "trades" : "order_events", ev->toJson());
+            if (pubClient.pending() >= 256 || pubClient.bufferedBytes() >= (1 << 16)) pubClient.flush();
+        }
+    });
+
+    Engine engine(minTick, maxTick);
+    auto push = [&](const OutEvent& e) { while (!outQ->push(e)) std::this_thread::yield(); };
+    OutEventSink<decltype(push)> sink{push};
     auto lastReport = std::chrono::steady_clock::now();
 
     while (true) {
-        auto item = ingestQueue.pop();
-        if (!item) {
+        auto msg = inQ->pop();
+        if (!msg) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
             continue;
         }
-        auto msg = protocol::parse(*item);
-        if (!msg) { ++malformed; continue; }
         engine.process(*msg, wallMs(), sink);
 
         auto now = std::chrono::steady_clock::now();
         if (now - lastReport > std::chrono::seconds(5)) {
             const auto& s = engine.stats();
             std::cerr << "[engine] messages=" << s.messages << " fills=" << s.fills
-                      << " rejects=" << s.rejects << " malformed=" << malformed << "\n";
+                      << " rejects=" << s.rejects << " malformed=" << malformed.load()
+                      << " seq=" << engine.lastSeq() << "\n";
             lastReport = now;
         }
     }
-
-    ingestThread.join();
-    return 0;
 }

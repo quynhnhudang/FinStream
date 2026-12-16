@@ -130,7 +130,11 @@ void test_rejects() {
     book.submit(N(1, Side::Buy, 100, 1), fills);
     CHECK(book.submit(N(1, Side::Buy, 100, 1), fills).reject == Reject::DuplicateId);
     CHECK(book.submit(N(2, Side::Buy, 100, 0), fills).reject == Reject::InvalidOrder);
-    CHECK(book.submit(N(3, Side::Buy, 0, 5), fills).reject == Reject::InvalidOrder);
+    CHECK(book.submit(N(3, Side::Buy, 0, 5), fills).reject == Reject::PriceOutOfRange);
+    CHECK(book.submit(N(4, Side::Buy, OrderBook::kDefaultMaxTick + 1, 5), fills).reject == Reject::PriceOutOfRange);
+    CHECK(book.submit(N(0, Side::Buy, 100, 5), fills).reject == Reject::InvalidOrder);   // id 0 reserved
+    CHECK(book.modify(1, OrderBook::kDefaultMaxTick + 1, 1, 0, fills).reject == Reject::PriceOutOfRange);
+    CHECK(book.contains(1));                                                             // untouched
 }
 
 void test_pool_exhaustion_rejects_instead_of_crashing() {
@@ -145,6 +149,33 @@ void test_pool_exhaustion_rejects_instead_of_crashing() {
     // a marketable order still trades even with the pool empty
     r = book.submit(N(id++, Side::Sell, 100, 3), fills);
     CHECK(r.reject == Reject::None && r.filledQty == 3);
+}
+
+void test_narrow_range_and_best_tracking() {
+    OrderBook::OrderPool pool;
+    OrderBook book(pool, 100, 300);                // custom range
+    fills.clear();
+    CHECK(book.submit(N(1, Side::Buy, 99, 1), fills).reject == Reject::PriceOutOfRange);
+    CHECK(book.submit(N(2, Side::Buy, 301, 1), fills).reject == Reject::PriceOutOfRange);
+    book.submit(N(3, Side::Buy, 100, 1), fills);   // range edges are valid
+    book.submit(N(4, Side::Sell, 300, 1), fills);
+    book.submit(N(5, Side::Buy, 230, 2), fills);   // far apart levels (crosses bitmap words)
+    book.submit(N(6, Side::Sell, 231, 2), fills);
+    CHECK(*book.bestBid() == 230 && *book.bestAsk() == 231);
+    book.cancel(5);
+    CHECK(*book.bestBid() == 100);
+    book.cancel(6);
+    CHECK(*book.bestAsk() == 300);
+    std::vector<std::pair<uint64_t, uint64_t>> lv;
+    book.submit(N(7, Side::Buy, 150, 4), fills);
+    book.submit(N(8, Side::Buy, 150, 6), fills);
+    book.forEachLevel(Side::Buy, 10, [&](uint64_t px, uint64_t q) { lv.push_back({px, q}); });
+    CHECK((lv == std::vector<std::pair<uint64_t, uint64_t>>{{150, 10}, {100, 1}}));
+    std::vector<Fill> f2;
+    book.modify(8, 150, 2, 0, f2);
+    lv.clear();
+    book.forEachLevel(Side::Buy, 1, [&](uint64_t px, uint64_t q) { lv.push_back({px, q}); });
+    CHECK((lv == std::vector<std::pair<uint64_t, uint64_t>>{{150, 6}}));
 }
 
 void test_memory_pool_reuse() {
@@ -176,15 +207,32 @@ void test_spsc_queue() {
 void test_protocol_parse() {
     auto m = protocol::parse(R"({"id": 7, "symbol": "AAPL", "side": "sell", "price": "150.25", "quantity": 10})");
     CHECK(m && m->type == MsgType::New && m->id == 7 && m->side == Side::Sell);
-    CHECK(m && m->priceTicks == 15025 && m->quantity == 10 && m->traderId == 0);
+    CHECK(m && m->priceTicks == 15025 && m->quantity == 10 && m->traderId == 0 && m->ts == -1);
     m = protocol::parse(R"({"type":"cancel","id":7,"symbol":"AAPL","trader":3})");
     CHECK(m && m->type == MsgType::Cancel && m->traderId == 3);
-    m = protocol::parse(R"({"type":"modify","id":7,"symbol":"AAPL","price":"1.00","quantity":0})");
-    CHECK(m && m->type == MsgType::Modify && m->priceTicks == 100 && m->quantity == 0);
+    m = protocol::parse(R"({"type":"modify","id":7,"symbol":"AAPL","price":"1.00","quantity":0,"ts":123})");
+    CHECK(m && m->type == MsgType::Modify && m->priceTicks == 100 && m->quantity == 0 && m->ts == 123);
+    m = protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":12.5,"quantity":1})");   // numeric price
+    CHECK(m && m->priceTicks == 1250);
+    m = protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":"7","quantity":1})");
+    CHECK(m && m->priceTicks == 700);
+    CHECK(protocol::decimalToTicks("150.250") == std::optional<uint64_t>(15025));
+    // rejected
     CHECK(!protocol::parse(R"({"type":"new","id":"x","symbol":"A","side":"buy","price":"1","quantity":1})"));
     CHECK(!protocol::parse(R"({"type":"zap","id":1,"symbol":"A"})"));
     CHECK(!protocol::parse(R"({"id":1,"symbol":"A","side":"up","price":"1","quantity":1})"));
     CHECK(!protocol::parse("garbage"));
+    CHECK(!protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":"1","quantity":1} trailing)"));
+    CHECK(!protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":"0.001","quantity":1})"));  // 0 ticks
+    CHECK(!protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":"1.005","quantity":1})"));  // off tick
+    CHECK(!protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":1e-3,"quantity":1})"));
+    CHECK(!protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":"-1","quantity":1})"));
+    CHECK(!protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":"1","quantity":-1})"));
+    CHECK(!protocol::parse(R"({"id":1,"symbol":"A","side":"buy","price":"1","quantity":4294967296})"));
+    CHECK(!protocol::parse(R"({"id":0,"symbol":"A","side":"buy","price":"1","quantity":1})"));
+    CHECK(!protocol::parse(std::string("{\"id\":1,\"symbol\":\"\u0000MSFT\",\"side\":\"buy\",\"price\":\"1\",\"quantity\":1}")));
+    CHECK(!protocol::parse(R"({"id":1,"symbol":"TOOLONGSYMBOL123","side":"buy","price":"1","quantity":1})"));
+    CHECK(!protocol::parse(R"([1,2,3])"));
     CHECK(protocol::price(15025) == "150.25" && protocol::price(1234567) == "12345.67" && protocol::price(5) == "0.05");
 }
 
@@ -322,6 +370,7 @@ int main(int argc, char** argv) {
     test_modify_priority_rules();
     test_rejects();
     test_pool_exhaustion_rejects_instead_of_crashing();
+    test_narrow_range_and_best_tracking();
     test_memory_pool_reuse();
     test_spsc_queue();
     test_protocol_parse();
