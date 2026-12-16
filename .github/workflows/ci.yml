@@ -117,7 +117,7 @@ jobs:
         run: python -m pytest -q ml_service data_gen
 
   frontend:
-    name: Frontend (vitest + build)
+    name: Frontend (vitest + build + Playwright)
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -132,6 +132,15 @@ jobs:
       - run: npm ci
       - run: npx vitest run
       - run: npm run build
+      - name: Playwright browser tests (mocked WebSocket + REST, Chromium)
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-results
+          path: frontend/test-results
 
   docker:
     name: Docker Compose (build + smoke test)

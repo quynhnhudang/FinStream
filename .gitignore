@@ -13,3 +13,7 @@ engine/engine
 
 db/pgdata/
 .venv/
+
+test-results/
+playwright-report/
+dist-live/

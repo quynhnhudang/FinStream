@@ -6,11 +6,12 @@ runs the whole stack: Redis Streams, Postgres, Prometheus and Grafana.
 
 ```
  data_gen (Python)          engine (C++)              ml_service (Python)          frontend (React)
- jump-diffusion price   →   ingest → match →      →    feature extraction    →     candlesticks
+ jump-diffusion price   →   ingest → match →      →    feature extraction    →     candles + tooltips
  path -> order flow          publish threads           + robust scaler             + MSE/threshold strip
- (market_sim.py)             (SPSC queues), flat       + trained autoencoder       + anomaly feed
-                             price-time book
-    │                             │                    + EMA threshold                  ▲
+ (market_sim.py)             (SPSC queues), flat       + trained autoencoder       + depth ladder, tape
+                             price-time book           + EMA threshold             + per-symbol rates
+    │                             │                    + depth books (depth.py)    + history (REST)
+    │                             │                                                     ▲
     └──► stream "orders" ─────────┘                          │                          │
           new/cancel/modify      stream "trades" ◄───────────┤                          │
           + trader id            stream "order_events" ◄─────┘                          │
@@ -53,6 +54,18 @@ input stream entry id:
 Modify keeps time priority only when the price is unchanged and the
 quantity doesn't increase. Otherwise the order is re-entered at the back of
 its new level, and may match immediately.
+
+ml_service → dashboard (WebSocket, `?token=` when `WS_AUTH_TOKEN` is set).
+Each scored trade is the engine trade plus the model's verdict; `depth` is
+the top `DEPTH_LEVELS` of a symbol's book, rebuilt from the engine events
+(`ml_service/depth.py`), sent at most every `DEPTH_INTERVAL_S` for symbols
+that changed, and for every symbol when a client connects:
+```json
+{"type":"trade","seq":42,"symbol":"AAPL","price":150.25,"quantity":4,"side":"buy","timestamp":1700000000000,
+ "mse":0.31,"threshold":0.62,"is_anomaly":false,"model_trained":true,"resting_order_id":1,"incoming_order_id":2,
+ "resting_trader":7,"incoming_trader":9}
+{"type":"depth","symbol":"AAPL","seq":57,"bids":[[150.24,300],[150.23,120]],"asks":[[150.26,80]]}
+```
 
 Parsing is strict. A message must be exactly one JSON object; `id` must be
 a positive integer; `price` must be > 0 and on the $0.01 grid (a string such
@@ -115,13 +128,14 @@ rejected with `price_out_of_range`.
     anomaly writer with retry/backoff, and the REST query builder.
     `metrics.py` — Prometheus metrics. `bench_inference.py` — inference
     latency/throughput vs batch size.
-- `frontend/` — React dashboard, canvas-rendered candles + volume + an
-  MSE/threshold strip, WebSocket client with throttled updates.
+- `frontend/` — React dashboard (see [Dashboard](#dashboard)). `src/model.js`
+  holds the pure data logic (candles, sensitivity, rates); components are one
+  per panel. Tests: `test/` (vitest + Testing Library), `e2e/` (Playwright).
 - `db/init.sql` — Postgres schema for the anomaly log.
 - `monitoring/` — Prometheus scrape config, Grafana datasource + dashboard
   provisioning (`grafana/dashboards/finstream.json`).
 - `.github/workflows/ci.yml` — CI: C++ (Release + ASan/UBSan + TSan),
-  Python, frontend, Docker Compose build + smoke test.
+  Python, frontend (vitest, build, Playwright), Docker Compose build + smoke test.
 - `.env.example` — every secret and host port Compose reads; copy to `.env`.
 - `scripts/e2e_local.sh` — local end-to-end smoke test (no Docker); scores
   the live run against the generator's labels with `scripts/live_eval.py`
@@ -251,7 +265,10 @@ host ports remapped via an env file), not on an x86 host:
   WebSocket refused clients without a token;
 - `docker compose restart engine` and `restart ml_service` stopped cleanly
   and resumed at the right `seq`;
-- restarting the generator twice caused no duplicate order ids.
+- restarting the generator twice caused no duplicate order ids;
+- the dashboard container, driven by headless Chromium (Playwright), showed
+  live trades, a depth ladder and history rows from the token-protected
+  REST API, with no page errors.
 
 The CI workflow itself hasn't run on GitHub.
 
@@ -294,8 +311,43 @@ Engine env: `REDIS_HOST`, `REDIS_PORT`, `ENGINE_MIN_PRICE` / `ENGINE_MAX_PRICE`
 ml_service env: `REDIS_HOST`, `REDIS_PORT`, `DATABASE_URL`, `WS_PORT` (8765),
 `HTTP_PORT` (8080), `WS_AUTH_TOKEN` (empty = no auth), `ALLOWED_ORIGINS`
 (`http://localhost:3000,http://localhost:5173`), `INFER_MAX_BATCH` (256),
-`ML_GROUP` / `ML_CONSUMER` (`ml_service` / `ml-1`), `ARTIFACT_DIR`, and the
-`EMA_*` threshold settings below.
+`ML_GROUP` / `ML_CONSUMER` (`ml_service` / `ml-1`), `DEPTH_INTERVAL_S` (0.25),
+`DEPTH_LEVELS` (10), `ARTIFACT_DIR`, and the `EMA_*` threshold settings below.
+
+Dashboard build args (Vite, compiled into the bundle): `VITE_WS_URL`,
+`VITE_API_URL`, `VITE_WS_TOKEN` (Compose passes `PUBLIC_WS_URL`,
+`PUBLIC_API_URL` and `WS_AUTH_TOKEN`).
+
+### Dashboard
+
+- **Price chart**: 1 s candles with volume and an `HH:MM:SS` time axis. Up
+  candles are hollow and down candles filled, so direction doesn't rely on
+  red/green alone. Flagged trades are violet dots with a dark ring. Hover a
+  candle, or Tab to the chart and use ←/→/Home/End (Esc clears), for a
+  tooltip with the time range, OHLC, volume, trade count and flagged count.
+  The tooltip is also a polite live region.
+- **Reconstruction error strip**: MSE against the effective threshold,
+  with an HTML legend.
+- **Depth ladder**: top 10 bid/ask levels with size bars and the spread.
+- **Trade tape**: the newest 40 trades. Flagged rows carry a ⚑ and the text
+  "anomaly" for screen readers.
+- **Anomaly rate per symbol**: trades and flagged share over the last 60 s
+  (by trade timestamp). Each symbol name is a button that selects it.
+- **Anomaly feed** across symbols, newest first, with mse / threshold.
+- **History**: stored anomalies from `GET /api/anomalies`, for the active
+  symbol or all symbols, with "load more" paging by cursor. It shows
+  errors for 401 (bad token) and 503 (no database).
+- **Sensitivity** slider (0.5×–2×): a trade counts as flagged when
+  `mse > threshold / sensitivity`. At 1× that matches the server's
+  decision. It re-flags the trades already on screen (the last 1,500 per
+  symbol). It is a view setting: the server, Postgres and other clients are
+  unaffected.
+- **Pause / resume** (button or `P` outside form fields): freezes the view
+  while trades queue, up to 50,000, after which the oldest are dropped and
+  a notice says how many. The button shows the queue length. Resume
+  applies everything queued at once.
+- New anomalies are announced to screen readers at most every 5 s
+  ("N new anomalies; latest …").
 
 ### REST: historical anomalies
 
@@ -421,7 +473,11 @@ REDIS_PORT=6390 ./engine/build/test_redis_client            # needs a live redis
 cd ml_service && ../.venv/bin/python -m pytest -q   # streams (needs redis-server), API/WS auth,
                                                     # Postgres writer + pagination (needs initdb/pg_ctl)
 .venv/bin/python -m pytest -q data_gen              # restart-safe order ids (needs redis-server)
-cd frontend && npm install && npx vitest run
+cd frontend && npm install && npx vitest run      # model, components, App (mock WebSocket + fetch)
+cd frontend && npx playwright install chromium && npm run test:e2e
+                                                  # production build in headless Chromium,
+                                                  # WebSocket + REST mocked by Playwright
+DASHBOARD=1 scripts/e2e_local.sh                  # the same dashboard against the real stack
 ```
 
 Sanitizers: configure with `-DFINSTREAM_SANITIZE=address,undefined` or
@@ -493,3 +549,21 @@ Measured on an Apple M5 laptop. Commands, per-run spread and caveats are in
   database, though they were already broadcast live.
 - Restarting ml_service resets the per-symbol EMA thresholds and feature
   history, so the flag rate runs high for a while after a restart.
+- The depth view is rebuilt from events, not from an engine snapshot. On
+  startup ml_service replays the retained `trades`/`order_events` up to its
+  committed `seq`. If `EVENTS_MAXLEN` has trimmed them, orders resting from
+  before the oldest retained event are missing from the ladder (logged as a
+  warning).
+  An aggressive order's ack and its trades are on different streams, so
+  one read can return the ack alone. The book then looks crossed, and that
+  symbol's depth update is held back until the trades arrive (one
+  `DEPTH_INTERVAL_S` or so). The e2e run checks that no crossed snapshot
+  reaches the WebSocket.
+- Dashboard: sensitivity, the flagged counter, the rates table and the
+  feed only cover trades the browser received, up to 1,500 per symbol. A
+  reload starts empty apart from the history panel. Candles are 1 s,
+  client-side, and a trade arriving after its bucket closed is dropped from
+  the chart (it still appears in the tape).
+- Playwright runs Chromium only. Firefox and WebKit, and screen readers,
+  were not tested; the accessibility work was checked through roles and
+  labels in tests, not with assistive technology.

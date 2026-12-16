@@ -9,6 +9,9 @@
 #   scripts/e2e_local.sh            # defaults below
 #   DURATION=60 scripts/e2e_local.sh
 #   RESTART_ENGINE=1 scripts/e2e_local.sh   # kill -9 the engine mid-run, restart it
+#   DASHBOARD=1 scripts/e2e_local.sh        # also drive the built dashboard in
+#                                           # headless Chromium against this stack
+#                                           # (frontend/e2e/live.spec.js)
 #
 # Also checks the engine's output streams: seq 1..max with no gaps once
 # duplicates are dropped (scripts/stream_check.py).
@@ -55,7 +58,9 @@ cp "$ROOT/engine/build/engine" "$WORK/engine"
 
 export REDIS_HOST=127.0.0.1 REDIS_PORT METRICS_PORT
 "$WORK/engine" >"$WORK/engine.log" 2>&1 & ENGINE_PID=$!; PIDS+=($ENGINE_PID)
+DASH_PORT="${DASH_PORT:-4174}"
 (cd "$ROOT/ml_service" && WS_PORT="$WS_PORT" HTTP_PORT="$HTTP_PORT" WS_AUTH_TOKEN="$TOKEN" \
+  ALLOWED_ORIGINS="http://localhost:3000,http://localhost:5173,http://127.0.0.1:$DASH_PORT" \
   DATABASE_URL="postgresql://finstream@127.0.0.1:$PG_PORT/finstream" \
   exec "$PY" -u service.py) >"$WORK/ml_service.log" 2>&1 & ML_PID=$!; PIDS+=($ML_PID)
 sleep 4   # model load + subscribe before orders start flowing
@@ -65,6 +70,12 @@ sleep 4   # model load + subscribe before orders start flowing
 PROBE_SECS=$((DURATION - 5))
 "$PY" "$ROOT/scripts/ws_probe.py" "ws://127.0.0.1:$WS_PORT/?token=$TOKEN" "$PROBE_SECS" "$WORK/trades.jsonl" >"$WORK/probe.json" &
 PROBE=$!
+DASH=""
+if [ "${DASHBOARD:-0}" = 1 ]; then
+  (sleep 15; cd "$ROOT/frontend" && DASH_PORT="$DASH_PORT" E2E_WS_URL="ws://127.0.0.1:$WS_PORT" \
+    E2E_API_URL="http://127.0.0.1:$HTTP_PORT" E2E_TOKEN="$TOKEN" \
+    npx playwright test -c playwright.live.config.js) >"$WORK/dashboard.log" 2>&1 & DASH=$!
+fi
 if [ "${RESTART_ENGINE:-0}" = 1 ]; then
   sleep $((DURATION / 2))
   echo "[e2e] kill -9 engine (pid $ENGINE_PID), restarting in 2s"
@@ -75,6 +86,11 @@ else
   sleep "$DURATION"
 fi
 wait "$PROBE" || true
+DASH_OK=1
+if [ -n "$DASH" ]; then
+  wait "$DASH" || DASH_OK=0
+  echo "[e2e] dashboard (playwright): $(grep -E "passed|failed" "$WORK/dashboard.log" | tr -s ' ' | paste -sd ' ' -)"
+fi
 
 ANOMS=$(psql -h 127.0.0.1 -p "$PG_PORT" -U finstream -d finstream -tAc "SELECT count(*) FROM anomalies")
 echo "[e2e] websocket probe: $(cat "$WORK/probe.json")"
@@ -86,6 +102,10 @@ grep "recovery:" "$WORK/engine.log" | sed 's/^/[e2e] /'
 # metrics, REST API, auth
 CHECKS_OK=1
 check() { if eval "$2"; then echo "[e2e] ok:   $1"; else echo "[e2e] FAIL: $1"; CHECKS_OK=0; fi; }
+probe() { "$PY" -c "import json; print(json.load(open('$WORK/probe.json'))['$1'])"; }
+check "depth messages reached the websocket" '[ "$(probe depth)" -gt 0 ]'
+check "every depth snapshot sorted and uncrossed" '[ "$(probe depth_bad)" = 0 ]'
+[ -n "$DASH" ] && check "dashboard drove the live stack in chromium" '[ "$DASH_OK" = 1 ]'
 check "engine /metrics counts orders" \
   '[ "$(curl -s "localhost:$METRICS_PORT/metrics" | awk "/^engine_orders_total/{print \$2}")" -gt 0 ]'
 check "engine /healthz" '[ "$(curl -s -o /dev/null -w %{http_code} "localhost:$METRICS_PORT/healthz")" = 200 ]'

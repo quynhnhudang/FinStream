@@ -5,7 +5,9 @@ ml_service: scores the engine's trades and serves the dashboard.
       -> micro-batched scoring               (Scorer.score_batch: features in seq
                                               order, one forward pass per batch)
       -> per-symbol EMA threshold            (autoencoder.EMAThreshold)
-      -> WebSocket broadcast  :WS_PORT       (token + origin checked)
+      -> WebSocket broadcast  :WS_PORT       (token + origin checked): trades, and
+                                              order book depth rebuilt from the events
+                                              (depth.py, at most every DEPTH_INTERVAL_S)
       -> Postgres anomaly log                (db.AnomalyWriter, retried w/ backoff)
   HTTP :HTTP_PORT  /api/anomalies, /healthz, /metrics   (api.py)
 
@@ -31,6 +33,7 @@ from api import make_app, token_ok
 from artifacts import DEFAULT_DIR, Scorer
 from autoencoder import EMAThreshold
 from db import AnomalyWriter, Backoff, anomaly_row
+from depth import DepthTracker, rebuild_from_streams
 from streams import StreamConsumer
 
 logging.basicConfig(level=logging.INFO, format="[ml_service] %(message)s")
@@ -45,6 +48,8 @@ ARTIFACT_DIR = os.getenv("ARTIFACT_DIR", DEFAULT_DIR)
 ML_GROUP = os.getenv("ML_GROUP", "ml_service")
 ML_CONSUMER = os.getenv("ML_CONSUMER", "ml-1")
 INFER_MAX_BATCH = int(os.getenv("INFER_MAX_BATCH", "256"))
+DEPTH_INTERVAL_S = float(os.getenv("DEPTH_INTERVAL_S", "0.25"))
+DEPTH_LEVELS = int(os.getenv("DEPTH_LEVELS", "10"))
 # Shared secret for WebSocket + /api (empty = open, for local development).
 WS_AUTH_TOKEN = os.getenv("WS_AUTH_TOKEN", "")
 # Browser origins allowed to connect (WebSocket Origin check + CORS).
@@ -61,6 +66,9 @@ class State:
         self.writer = None
         self.last_poll = time.monotonic()
         self.clients = set()
+        self.depth = DepthTracker(levels=DEPTH_LEVELS)
+        self.last_depth_sent = 0.0
+        self.depth_rebuilt = False
 
 
 # ------------------------------------------------------------------ WebSocket
@@ -90,6 +98,8 @@ def ws_handler(state):
         metrics.WS_CLIENTS.set(len(state.clients))
         log.info(f"dashboard client connected ({len(state.clients)} total)")
         try:
+            for m in state.depth.all_messages():   # current books, so the ladder isn't empty
+                await websocket.send(json.dumps(m))
             async for _ in websocket:   # clients don't send anything we use
                 pass
         finally:
@@ -152,6 +162,12 @@ def handle_batch(state, scorer, thresholds, batch):
             log.info(f"ANOMALY {symbol} price={trade['price']} mse={mse:.4f} > {threshold:.4f}")
             if state.writer:
                 state.writer.submit(anomaly_row(trade, mse, threshold))
+    for it in batch.items:   # every event, in seq order
+        state.depth.apply(it.msg)
+    now = time.monotonic()
+    if now - state.last_depth_sent >= DEPTH_INTERVAL_S:
+        out.extend(state.depth.take_dirty())
+        state.last_depth_sent = now
     broadcast(state, out)
     metrics.DUPLICATES_SKIPPED.inc(sum(len(v) for v in batch.skipped.values()))
     return out
@@ -169,6 +185,16 @@ async def consumer_loop(state, scorer, thresholds, stop, r=None):
                     None, lambda: StreamConsumer(r, group=ML_GROUP, consumer=ML_CONSUMER))
                 log.info(f"consuming 'trades' + 'order_events' as {ML_GROUP}/{ML_CONSUMER} "
                          f"(resuming after seq {consumer.committed})")
+                if not state.depth_rebuilt:   # once per process; later reconnects keep the books
+                    n, complete = await loop.run_in_executor(
+                        None, rebuild_from_streams, state.depth, r, dict(consumer.committed))
+                    state.depth_rebuilt = True
+                    msg = f"depth: rebuilt books from {n} committed events"
+                    if complete:
+                        log.info(msg)
+                    else:
+                        log.warning(msg + "; history is trimmed, so orders resting from before "
+                                    "the oldest retained event are missing from the depth view")
             batch = await loop.run_in_executor(None, consumer.poll)
             state.last_poll = time.monotonic()
             handle_batch(state, scorer, thresholds, batch)
