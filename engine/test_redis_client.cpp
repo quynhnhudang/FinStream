@@ -2,7 +2,7 @@
 //
 //   REDIS_HOST=127.0.0.1 REDIS_PORT=6390 ./build/test_redis_client
 //
-// Checks a single publish, then 5000 pipelined publishes (appendPublish +
+// Checks a single publish, then 5000 pipelined publishes (append +
 // flush) arriving complete and in order, including payloads with CR/LF and
 // binary-ish bytes, which exercise RESP bulk-string framing.
 #include <chrono>
@@ -28,7 +28,7 @@ int main() {
         RedisClient pub(host, port);
         pub.publish(channel, "hello world");
         for (int i = 0; i < n; ++i) {
-            pub.appendPublish(channel, "msg " + std::to_string(i) + (i % 7 == 0 ? "\r\n$3\r\n*" : ""));
+            pub.append({"PUBLISH", channel, "msg " + std::to_string(i) + (i % 7 == 0 ? "\r\n$3\r\n*" : "")});
             if (pub.pending() == 256) pub.flush();
         }
         pub.flush();

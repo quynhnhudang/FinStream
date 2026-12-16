@@ -11,20 +11,23 @@ for the plumbing (Redis + Postgres).
  (market_sim.py)             (SPSC queues), flat       + trained autoencoder       + anomaly feed
                              price-time book
     │                             │                    + EMA threshold                  ▲
-    └──────────► Redis "orders" ──┘                          │                          │
-          new/cancel/modify      Redis "trades" ◄────────────┤                          │
-          + trader id            Redis "order_events" ◄──────┘                          │
+    └──► stream "orders" ─────────┘                          │                          │
+          new/cancel/modify      stream "trades" ◄───────────┤                          │
+          + trader id            stream "order_events" ◄─────┘                          │
                                  (ack/cancel/modify/reject)  └── WebSocket :8765 ────────┘
                                                              └── Postgres (anomaly log)
 ```
 
 ### Wire format
 
-Orders (`orders` channel). `type` defaults to `new` and `trader` to 0;
+All three are Redis **streams** (each entry has one field, `data`, holding the
+JSON), read through consumer groups: see [Delivery guarantees](#delivery-guarantees).
+
+Orders (`orders` stream). `type` defaults to `new` and `trader` to 0;
 for `modify`, `quantity` is the new *open* quantity:
 ```json
 {"type":"new",   "id":1, "symbol":"AAPL", "side":"buy", "price":"150.25", "quantity":10, "trader":7}
-{"type":"cancel","seq":43,"id":1, "symbol":"AAPL", "trader":7}
+{"type":"cancel","id":1, "symbol":"AAPL", "trader":7}
 {"type":"modify","id":1, "symbol":"AAPL", "price":"150.20", "quantity":5, "trader":7}
 ```
 Engine output. Trades go on `trades`, everything else on `order_events`.
@@ -32,8 +35,10 @@ Per message the order is: new → `ack`, trades…; modify → `modify`,
 trades…; cancel → `cancel`; anything invalid → `reject`
 (`unknown_order`, `duplicate_id`, `invalid_order`, `pool_exhausted`,
 `price_out_of_range`). Every event carries `seq`, which increases by
-exactly 1 per event the engine emits, across both channels. A consumer can
-use it to detect gaps and drop duplicates:
+exactly 1 per event the engine emits, across both streams. A consumer can
+use it to detect gaps and drop duplicates. `timestamp` is the engine's
+clock: the order's `ts` if it has one, else the millisecond part of the
+input stream entry id:
 ```json
 {"type":"trade","seq":42,"symbol":"AAPL","price":150.25,"quantity":4,"resting_order_id":1,"incoming_order_id":2,
  "resting_trader":7,"incoming_trader":9,"side":"buy","timestamp":1700000000000}
@@ -71,13 +76,13 @@ rejected with `price_out_of_range`.
   - `Protocol.h` — strict parsing (nlohmann/json SAX handler into a
     fixed-size `InMsg`) and serialization. `OutEvent.h` — fixed-size event
     record passed from the matching thread to the publisher.
-  - `main.cpp` — Redis process with three threads: ingest (SUBSCRIBE +
-    parse), matching, and publish (pipelined PUBLISH), connected by SPSC
+  - `main.cpp` — Redis process with three threads: ingest (XREADGROUP +
+    parse), matching, and publish (pipelined XADD, then XACK), connected by SPSC
     queues. Logs stats every 5s. `replay.cpp` — the same parser + engine
     over stdin/stdout (JSON lines), used for differential testing and
     end-to-end timing.
   - `SPSCQueue.h`, `MemoryPool.h`, `RedisClient.h` (raw RESP over TCP,
-    pipelining).
+    pipelining), `Streams.h` (stream ids, consumer-group helpers).
   - `bench/` — order-book and parser benchmarks, plus the old `std::map`
     book kept as a baseline. `fuzz/` — protocol fuzzer with a DOM-parser
     oracle.
@@ -100,13 +105,15 @@ rejected with `price_out_of_range`.
   - `train.py`, `evaluate.py`, `dataset.py` — offline training/evaluation.
   - `artifacts/` — the committed trained bundle (`model.pt`, `scaler.json`,
     `metadata.json`).
-  - `service.py` — Redis subscriber → scoring → WebSocket broadcast →
-    Postgres logging.
+  - `service.py` — stream consumer → scoring → WebSocket broadcast →
+    Postgres logging. `streams.py` — consumer-group reader with pending
+    recovery, seq de-duplication and seq-ordered merging of the two streams.
 - `frontend/` — React dashboard, canvas-rendered candles + volume + an
   MSE/threshold strip, WebSocket client with throttled updates.
 - `db/init.sql` — Postgres schema for the anomaly log.
 - `scripts/e2e_local.sh` — local end-to-end smoke test (no Docker); scores
-  the live run against the generator's labels with `scripts/live_eval.py`.
+  the live run against the generator's labels with `scripts/live_eval.py`
+  and checks stream seq continuity with `scripts/stream_check.py`.
 - `docs/evaluation.md` — detector evaluation (generated).
 
 ## Model: training and evaluation
@@ -235,7 +242,59 @@ scripts/e2e_local.sh    # starts its own redis :6390 + postgres :5440, ~45s
 Generator env: `SYMBOLS`, `TICK_INTERVAL_S` (0.2), `INJECT_ANOMALIES`
 (true), `ANOMALY_PROB` (0.005 per symbol per tick; it was 0.03, at which
 most trades involve an injected order and the feed is all alarms), `SEED`,
-`LABELS_FILE` (write ground truth for injected orders as JSON lines).
+`LABELS_FILE` (write ground truth for injected orders as JSON lines),
+`ORDERS_MAXLEN` (0 = never trim `orders`; see below).
+
+Engine env: `REDIS_HOST`, `REDIS_PORT`, `ENGINE_MIN_PRICE` / `ENGINE_MAX_PRICE`
+(0.01 / 2000.00), `EVENTS_MAXLEN` (100000, approximate cap on `trades` and
+`order_events`; 0 = unbounded), `ENGINE_GROUP` / `ENGINE_CONSUMER`
+(`engine` / `engine-1`). ml_service env adds `ML_GROUP` / `ML_CONSUMER`
+(`ml_service` / `ml-1`).
+
+## Delivery guarantees
+
+Orders, trades and order events go through Redis Streams with consumer
+groups. Delivery is **at-least-once**: nothing is lost across a crash of
+the engine or ml_service, but an event can be delivered twice, so
+consumers de-duplicate by `seq`.
+
+- **Engine input.** The engine reads `orders` as group `engine`. It
+  acknowledges (XACK) an order only after writing all of that order's
+  events, in the same pipeline and after the XADDs, so Redis applies the
+  ack after them. A crash can therefore leave orders that were processed
+  and published but not acknowledged. It never leaves orders that were
+  acknowledged but whose events weren't written.
+- **Engine restart.** The book lives in memory, so on startup the engine
+  rebuilds it. It replays the acknowledged part of `orders` without
+  publishing anything, then reprocesses the pending (delivered,
+  unacknowledged) entries normally, then reads new ones. Matching is
+  deterministic and the clock comes from the input entry id, so reissued
+  events are **identical** to the originals, same `seq` included.
+  `engine/test_streams_restart.py` crashes the engine on purpose at the
+  worst moment (`ENGINE_FAULT_EXIT_BEFORE_ACK`, test only), adds more
+  orders while it's down, restarts it, and checks that the de-duplicated
+  output equals one uninterrupted offline run, with no seq gaps.
+- **ml_service.** It reads `trades` + `order_events` as group `ml_service`.
+  It drains its own pending list first after a restart, merges the two
+  streams back into engine order by `seq`, and acknowledges only after
+  handling. An entry whose `seq` is not above the highest one already seen
+  on its stream is skipped. That high-water mark is stored in Redis in the
+  same MULTI/EXEC as the XACK, so it survives restarts. Anomaly inserts are
+  idempotent (`UNIQUE (seq, detected_at)`, `ON CONFLICT DO NOTHING`).
+- **What can still repeat.** If ml_service crashes after handling a batch
+  but before acknowledging it, that batch is handled again on restart. The
+  database ignores the duplicates, but dashboard clients may see those
+  trades twice. Each broadcast carries `seq`, so a client can drop them.
+
+
+`RESTART_ENGINE=1 scripts/e2e_local.sh` kills the engine with `kill -9`
+halfway through and restarts it. One 40s run printed `recovery: replayed
+3605 acknowledged entries silently, reprocessed 9 pending; seq=5169` and
+`{"events": 10418, "max_seq": 10418, "gaps": 0, "duplicates": 0, ...,
+"ok": true}`. Those 9 orders had been read but not yet published when the
+engine died, so no duplicates were needed. A kill in the window between
+publishing and acknowledging is hard to hit by timing at this order rate,
+so the restart test covers that case deterministically.
 
 `scripts/e2e_local.sh` prints the live run scored against those labels, e.g.
 `{"trades": 3408, "labeled_trades": 17, "flagged": 293, "precision": 0.027,
@@ -251,8 +310,9 @@ cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release && cmake --build engi
 (cd engine/build && ctest --output-on-failure)   # book unit + randomized differential vs naive book,
                                                  # SPSC stress, 300k-input protocol fuzz
 .venv/bin/python -m pytest -q engine/test_differential.py   # C++ engine == Python mirror, event for event
+.venv/bin/python -m pytest -q engine/test_streams_restart.py  # crash between publish and ack, restart
 REDIS_PORT=6390 ./engine/build/test_redis_client            # needs a live redis on that port
-cd ml_service && ../.venv/bin/python -m pytest -q
+cd ml_service && ../.venv/bin/python -m pytest -q   # includes test_streams.py (needs redis-server)
 cd frontend && npm install && npx vitest run
 ```
 
@@ -274,7 +334,9 @@ Measured on an Apple M5 laptop. Commands, per-run spread and caveats are in
   scanner and ~1100 ns for nlohmann's DOM API.
 - Replay (parse + match + serialize, one thread, 530k orders): ~900k
   orders/s, vs ~320k before.
-- Not measured: the networked engine's throughput through Redis.
+- Networked engine through Redis Streams (preloaded backlog, Redis on the
+  same machine): ~380k orders/s (~540k events/s) including XADD of events
+  and XACK; startup rebuild of a 530k-order stream ~0.6 s.
 
 ## Limitations
 
@@ -296,7 +358,18 @@ Measured on an Apple M5 laptop. Commands, per-run spread and caveats are in
 - On pool exhaustion (65,536 resting orders per symbol) new resting orders
   are rejected with `pool_exhausted`. The engine no longer crashes, but those
   orders are dropped.
-- Engine has no persistence: the order book starts flat on restart.
+- The engine has no snapshots. On restart it rebuilds the book by replaying
+  the whole `orders` stream, which takes time proportional to its length
+  (about 0.6 s per 530k orders on the benchmark machine) and
+  requires the stream to be kept in full. With `ORDERS_MAXLEN` set, or if
+  Redis loses data, the rebuilt book and the `seq` numbering won't match
+  the previous run (the engine logs a warning when it detects trimming).
+- One engine instance per `orders` stream. The consumer group tracks
+  delivery and acks, not a way to shard matching across engines.
+- Redis persistence in Compose is AOF with `everysec` fsync, so a Redis
+  crash (not an engine crash) can lose up to about one second of writes.
+- `EVENTS_MAXLEN` trims `trades`/`order_events`. A consumer that falls
+  more than that far behind loses events, which shows up as a `seq` gap.
 - The price grid is fixed per process (`ENGINE_MIN_PRICE`..`ENGINE_MAX_PRICE`,
   one 24-byte level per cent per side). At the defaults that is about
   9.6 MB of levels plus a 4 MB order pool per symbol, allocated when the

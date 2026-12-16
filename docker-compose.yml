@@ -1,8 +1,11 @@
-version: "3.9"
-
 services:
   redis:
     image: redis:7-alpine
+    # The streams are the system of record (the engine rebuilds its book by
+    # replaying "orders"), so persist them: AOF, fsync every second.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redisdata:/data
     ports:
       - "6379:6379"
     healthcheck:
@@ -82,3 +85,4 @@ services:
 
 volumes:
   pgdata:
+  redisdata:

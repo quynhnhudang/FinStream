@@ -20,6 +20,15 @@ ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS incoming_order_id BIGINT;
 ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS resting_trader    INTEGER;
 ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS incoming_trader   INTEGER;
 
+-- Engine event seq (added with Redis Streams). The engine may re-send a
+-- trade after a crash (same seq, same timestamp), and ml_service may re-handle
+-- a trade it had not acknowledged; this index makes the insert idempotent.
+-- detected_at is part of the key because seq restarts at 1 if the Redis
+-- streams are ever wiped.
+ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS seq BIGINT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_anomalies_seq_time
+    ON anomalies (seq, detected_at);
+
 CREATE INDEX IF NOT EXISTS idx_anomalies_symbol_time
     ON anomalies (symbol, detected_at DESC);
 

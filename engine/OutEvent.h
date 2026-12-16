@@ -3,20 +3,26 @@
 // thread through an SPSC queue. The matching thread only fills in plain
 // fields; all string formatting (and the Redis I/O) happens on the
 // publisher thread, off the matching hot path.
+//
+// InputDone is not published: it marks "every event for input entry
+// `input` has been queued", so the publisher may XACK that entry once the
+// events before it are written.
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include "OrderBook.h"
 #include "Protocol.h"
+#include "Streams.h"
 
 struct OutEvent {
-    enum Kind : uint8_t { Ack, Trade, Cancel, Modify, RejectEv } kind = Ack;
+    enum Kind : uint8_t { Ack, Trade, Cancel, Modify, RejectEv, InputDone } kind = Ack;
     uint64_t seq = 0;
     uint64_t ts = 0;
     InMsg msg;           // the message that caused it (symbol, id, price, ...)
     Fill fill{};         // Trade
     OrderResult result;  // Cancel / Modify
     Reject reason = Reject::None;
+    streams::StreamId input;   // InputDone
 
     bool isTrade() const { return kind == Trade; }
 
@@ -27,9 +33,20 @@ struct OutEvent {
             case Cancel: return protocol::cancelJson(msg, result, ts, seq);
             case Modify: return protocol::modifyJson(msg, result, ts, seq);
             case RejectEv: return protocol::rejectJson(msg, reason, ts, seq);
+            case InputDone: break;
         }
         return {};
     }
+};
+
+// Sink that drops everything: used while rebuilding the book from already
+// acknowledged input on startup (the events were published before).
+struct NullSink {
+    void ack(const InMsg&, uint64_t, uint64_t) {}
+    void trade(const InMsg&, const Fill&, uint64_t, uint64_t) {}
+    void cancelled(const InMsg&, const OrderResult&, uint64_t, uint64_t) {}
+    void modified(const InMsg&, const OrderResult&, uint64_t, uint64_t) {}
+    void rejected(const InMsg&, Reject, uint64_t, uint64_t) {}
 };
 
 // Engine sink that turns callbacks into OutEvents via a push function.

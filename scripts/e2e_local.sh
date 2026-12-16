@@ -8,6 +8,10 @@
 #
 #   scripts/e2e_local.sh            # defaults below
 #   DURATION=60 scripts/e2e_local.sh
+#   RESTART_ENGINE=1 scripts/e2e_local.sh   # kill -9 the engine mid-run, restart it
+#
+# Also checks the engine's output streams: seq 1..max with no gaps once
+# duplicates are dropped (scripts/stream_check.py).
 #
 # Needs: redis-server, initdb/pg_ctl/psql (Postgres 14+), a C++17 compiler,
 # and the Python venv (.venv) with ml_service/requirements.txt installed.
@@ -47,7 +51,7 @@ echo "[e2e] building engine"
 cp "$ROOT/engine/build/engine" "$WORK/engine"
 
 export REDIS_HOST=127.0.0.1 REDIS_PORT
-"$WORK/engine" >"$WORK/engine.log" 2>&1 & PIDS+=($!)
+"$WORK/engine" >"$WORK/engine.log" 2>&1 & ENGINE_PID=$!; PIDS+=($ENGINE_PID)
 (cd "$ROOT/ml_service" && WS_PORT="$WS_PORT" \
   DATABASE_URL="postgresql://finstream@127.0.0.1:$PG_PORT/finstream" \
   exec "$PY" -u service.py) >"$WORK/ml_service.log" 2>&1 & PIDS+=($!)
@@ -58,7 +62,15 @@ sleep 4   # model load + subscribe before orders start flowing
 PROBE_SECS=$((DURATION - 5))
 "$PY" "$ROOT/scripts/ws_probe.py" "ws://127.0.0.1:$WS_PORT" "$PROBE_SECS" "$WORK/trades.jsonl" >"$WORK/probe.json" &
 PROBE=$!
-sleep "$DURATION"
+if [ "${RESTART_ENGINE:-0}" = 1 ]; then
+  sleep $((DURATION / 2))
+  echo "[e2e] kill -9 engine (pid $ENGINE_PID), restarting in 2s"
+  kill -9 "$ENGINE_PID"; sleep 2
+  "$WORK/engine" >>"$WORK/engine.log" 2>&1 & ENGINE_PID=$!; PIDS+=($ENGINE_PID)
+  sleep $((DURATION - DURATION / 2 - 2))
+else
+  sleep "$DURATION"
+fi
 wait "$PROBE" || true
 
 ANOMS=$(psql -h 127.0.0.1 -p "$PG_PORT" -U finstream -d finstream -tAc "SELECT count(*) FROM anomalies")
@@ -66,10 +78,14 @@ echo "[e2e] websocket probe: $(cat "$WORK/probe.json")"
 echo "[e2e] anomalies in postgres: $ANOMS"
 echo "[e2e] engine: $(grep -c . "$WORK/engine.log") log lines, last: $(tail -1 "$WORK/engine.log")"
 grep -m1 -E "loaded trained model|NO USABLE" "$WORK/ml_service.log" | sed 's/^/[e2e] ml_service: /'
+grep "recovery:" "$WORK/engine.log" | sed 's/^/[e2e] /'
+STREAMS_OK=1
+STREAMS=$("$PY" "$ROOT/scripts/stream_check.py" "$REDIS_PORT") || STREAMS_OK=0
+echo "[e2e] streams: $STREAMS"
 echo "[e2e] live vs ground truth: $("$PY" "$ROOT/scripts/live_eval.py" "$WORK/labels.jsonl" "$WORK/trades.jsonl")"
 
 TRADES=$("$PY" -c "import json,sys; print(json.load(open('$WORK/probe.json'))['trades'])")
-if [ "$TRADES" -gt 0 ] && [ "$ANOMS" -gt 0 ]; then
+if [ "$TRADES" -gt 0 ] && [ "$ANOMS" -gt 0 ] && [ "$STREAMS_OK" = 1 ]; then
   echo "[e2e] PASS"
 else
   echo "[e2e] FAIL (logs in $WORK)"; exit 1

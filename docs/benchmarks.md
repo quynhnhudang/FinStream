@@ -154,14 +154,38 @@ POSIX `getline` with a 1 MiB output buffer. Its output is byte-identical to
 before apart from the new `seq` field, and the differential test against the
 Python reference engine checks every event, including `seq`.
 
+## 4. Networked engine through Redis Streams: `bench_streams.py`
+
+Added in Phase 5. This runs the real `engine` binary (ingest thread →
+matching thread → publisher thread) against a throwaway local
+`redis-server` 8.8.0 on the same machine. It preloads the 529,741-order
+replay corpus into `orders`, starts the engine, and times until every
+entry is delivered and acknowledged. Acknowledgement happens only after
+the order's events are XADDed, so this includes writing all 751,737 events
+to `trades`/`order_events`. It then restarts the engine and times the
+startup rebuild, a silent replay of the acknowledged stream. Polling uses a
+20 ms granularity, and the times include process start.
+
+```sh
+python engine/bench/make_corpus.py /tmp/c_replay.jsonl
+python engine/bench/bench_streams.py /tmp/c_replay.jsonl 3
+```
+
+| run | consume + publish + ack | orders/s | events/s | restart rebuild | rebuild orders/s |
+|---|---|---|---|---|---|
+| 0 | 1.43 s | 371 k | 527 k | 0.60 s | 884 k |
+| 1 | 1.38 s | 383 k | 543 k | 0.60 s | 883 k |
+| 2 | 1.35 s | 393 k | 558 k | 0.59 s | 901 k |
+
+Redis runs on the same 10-core machine, so the two processes compete for
+CPU and memory bandwidth, and this is a burst over a preloaded backlog, not
+a sustained rate. There is no earlier networked baseline (the pre-Phase-5
+engine used pub/sub and was never measured), so this table has no "before"
+column. In the local e2e run the generator produces about 160 orders/s, far
+below these limits.
+
 ## What is *not* measured here
 
-- **Throughput of the networked engine** (`engine` binary: Redis → ingest
-  thread → matching thread → publisher thread → Redis). The publisher
-  pipelines `PUBLISH` commands (flushing every 256 messages or 64 KB, or
-  when idle), but I have not benchmarked the full Redis round trip. In the
-  local e2e run the generator produces about 160 orders/s, far below any of
-  the limits above.
 - **Linux numbers.** Everything above is macOS on Apple Silicon. The
   sanitizer runs below used a Linux container, but no timings were taken
   there.

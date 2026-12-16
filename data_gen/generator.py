@@ -1,6 +1,11 @@
 """
-Publishes the simulated order flow (market_sim.OrderFlow) to Redis for the
-C++ engine to match: new / cancel / modify messages from many traders. With
+Appends the simulated order flow (market_sim.OrderFlow) to the Redis stream
+"orders" (XADD, field "data" = JSON) for the C++ engine to match: new /
+cancel / modify messages from many traders.
+
+The stream is not trimmed by default: the engine rebuilds its order book on
+restart by replaying it (README "Delivery guarantees"). ORDERS_MAXLEN > 0
+caps it (approximately), at the cost of exact restart recovery. With
 INJECT_ANOMALIES on, OrderFlow occasionally emits fat-finger, off-market,
 flash-crash, spoofing and wash-trading orders.
 
@@ -28,6 +33,8 @@ INJECT_ANOMALIES = os.getenv("INJECT_ANOMALIES", "true").lower() == "true"
 ANOMALY_PROB = float(os.getenv("ANOMALY_PROB", "0.005"))
 SEED = os.getenv("SEED")
 LABELS_FILE = os.getenv("LABELS_FILE")
+ORDERS_STREAM = os.getenv("ORDERS_STREAM", "orders")
+ORDERS_MAXLEN = int(os.getenv("ORDERS_MAXLEN", "0"))
 
 
 def main():
@@ -45,7 +52,9 @@ def main():
     }
 
     labels = open(LABELS_FILE, "a", buffering=1) if LABELS_FILE else None
+    trim = {"maxlen": ORDERS_MAXLEN, "approximate": True} if ORDERS_MAXLEN > 0 else {}
     while True:
+        pipe = r.pipeline(transaction=False)   # one round trip per tick
         for symbol in SYMBOLS:
             for m in flows[symbol].step():
                 if m.get("anomaly"):
@@ -55,7 +64,8 @@ def main():
                     if m["anomaly"] != "flash_crash":
                         log.info(f"injected {m['anomaly']} order: {symbol} {m['side']} "
                                  f"{m['quantity']}@{m['price']:.2f} trader={m['trader']}")
-                r.publish("orders", json.dumps(wire_message(m)))
+                pipe.xadd(ORDERS_STREAM, {"data": json.dumps(wire_message(m))}, **trim)
+        pipe.execute()
         time.sleep(TICK_INTERVAL_S)
 
 

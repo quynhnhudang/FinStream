@@ -1,10 +1,12 @@
 """
-Subscribes to Redis "trades" and "order_events", scores each trade with the
-autoencoder, flags anomalies via the EMA threshold, and pushes trades out
-over WebSocket for the dashboard. Anomalies also get written to Postgres.
-Order events (ack/cancel/modify) are not scored; they feed the per-trader
-order-level features. Both channels are read on one connection, so they
-arrive in the order the engine published them.
+Consumes the engine's Redis streams "trades" and "order_events" (consumer
+group ML_GROUP, see streams.py), scores each trade with the autoencoder,
+flags anomalies via the EMA threshold, and pushes trades out over WebSocket
+for the dashboard. Anomalies also get written to Postgres (idempotently,
+keyed by the engine's seq). Order events (ack/cancel/modify) are not
+scored; they feed the per-trader order-level features. Entries are
+acknowledged only after they have been handled, and the two streams are
+merged back into engine order by seq.
 """
 import asyncio
 import json
@@ -16,6 +18,7 @@ import websockets
 
 from artifacts import DEFAULT_DIR, Scorer
 from autoencoder import EMAThreshold
+from streams import StreamConsumer
 
 try:
     import asyncpg
@@ -30,6 +33,8 @@ REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 WS_PORT = int(os.getenv("WS_PORT", "8765"))
 DATABASE_URL = os.getenv("DATABASE_URL")
 ARTIFACT_DIR = os.getenv("ARTIFACT_DIR", DEFAULT_DIR)
+ML_GROUP = os.getenv("ML_GROUP", "ml_service")
+ML_CONSUMER = os.getenv("ML_CONSUMER", "ml-1")
 
 CONNECTED_CLIENTS = set()
 
@@ -66,63 +71,61 @@ async def log_anomaly_to_db(pool, trade, mse, threshold):
         await conn.execute(
             """INSERT INTO anomalies (symbol, price, quantity, mse, threshold, detected_at,
                                       resting_order_id, incoming_order_id,
-                                      resting_trader, incoming_trader)
-               VALUES ($1, $2, $3, $4, $5, to_timestamp($6 / 1000.0), $7, $8, $9, $10)""",
+                                      resting_trader, incoming_trader, seq)
+               VALUES ($1, $2, $3, $4, $5, to_timestamp($6 / 1000.0), $7, $8, $9, $10, $11)
+               ON CONFLICT (seq, detected_at) DO NOTHING""",
             trade["symbol"], float(trade["price"]), int(trade["quantity"]),
             mse, threshold, trade["timestamp"],
             trade.get("resting_order_id"), trade.get("incoming_order_id"),
-            trade.get("resting_trader"), trade.get("incoming_trader"),
+            trade.get("resting_trader"), trade.get("incoming_trader"), trade.get("seq"),
         )
 
 
 async def redis_consumer_loop(scorer, thresholds, db_pool, loop):
     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
-    pubsub = r.pubsub()
-    pubsub.subscribe("trades", "order_events")
-    log.info(f"subscribed to redis 'trades' + 'order_events' at {REDIS_HOST}:{REDIS_PORT}")
-
-    def blocking_get():
-        for message in pubsub.listen():
-            if message["type"] == "message":
-                return message["channel"], message["data"]
+    consumer = StreamConsumer(r, group=ML_GROUP, consumer=ML_CONSUMER)
+    log.info(f"consuming streams 'trades' + 'order_events' as {ML_GROUP}/{ML_CONSUMER} "
+             f"at {REDIS_HOST}:{REDIS_PORT} (resuming after seq {consumer.committed})")
 
     while True:
-        channel, raw = await loop.run_in_executor(None, blocking_get)
-        try:
-            msg = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if channel == "order_events":
-            scorer.extractor.observe(msg)
-            continue
-        trade = msg
+        batch = await loop.run_in_executor(None, consumer.poll)
+        for item in batch.items:
+            if item.stream == "order_events":
+                scorer.extractor.observe(item.msg)
+            else:
+                await handle_trade(item.msg, scorer, thresholds, db_pool)
+        await loop.run_in_executor(None, consumer.commit, batch)
 
-        symbol = trade["symbol"]
-        mse = scorer.score(trade)  # features -> trained scaler -> autoencoder MSE
 
-        ema = thresholds[symbol]
-        is_anomaly, threshold = ema.update_and_check(mse, trade.get("timestamp"))
+async def handle_trade(msg, scorer, thresholds, db_pool):
+    trade = msg
+    symbol = trade["symbol"]
+    mse = scorer.score(trade)  # features -> trained scaler -> autoencoder MSE
 
-        await broadcast({
-            "type": "trade",
-            "symbol": symbol,
-            "price": trade["price"],
-            "quantity": trade["quantity"],
-            "timestamp": trade["timestamp"],
-            "mse": mse,
-            "threshold": None if threshold == float("inf") else threshold,
-            "is_anomaly": is_anomaly,
-            "model_trained": scorer.trained,
-            "side": trade.get("side"),
-            "resting_order_id": trade.get("resting_order_id"),
-            "incoming_order_id": trade.get("incoming_order_id"),
-            "resting_trader": trade.get("resting_trader"),
-            "incoming_trader": trade.get("incoming_trader"),
-        })
+    ema = thresholds[symbol]
+    is_anomaly, threshold = ema.update_and_check(mse, trade.get("timestamp"))
 
-        if is_anomaly:
-            log.info(f"ANOMALY {symbol} price={trade['price']} mse={mse:.4f} > {threshold:.4f}")
-            await log_anomaly_to_db(db_pool, trade, mse, threshold)
+    await broadcast({
+        "type": "trade",
+        "seq": trade.get("seq"),
+        "symbol": symbol,
+        "price": trade["price"],
+        "quantity": trade["quantity"],
+        "timestamp": trade["timestamp"],
+        "mse": mse,
+        "threshold": None if threshold == float("inf") else threshold,
+        "is_anomaly": is_anomaly,
+        "model_trained": scorer.trained,
+        "side": trade.get("side"),
+        "resting_order_id": trade.get("resting_order_id"),
+        "incoming_order_id": trade.get("incoming_order_id"),
+        "resting_trader": trade.get("resting_trader"),
+        "incoming_trader": trade.get("incoming_trader"),
+    })
+
+    if is_anomaly:
+        log.info(f"ANOMALY {symbol} price={trade['price']} mse={mse:.4f} > {threshold:.4f}")
+        await log_anomaly_to_db(db_pool, trade, mse, threshold)
 
 
 async def main():
