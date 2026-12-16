@@ -74,7 +74,9 @@ def redis_port(tmp_path):
 
 
 def start_engine(engine_bin, port, log_path, **env):
-    e = dict(os.environ, REDIS_HOST="127.0.0.1", REDIS_PORT=str(port), **env)
+    # EVENTS_MAXLEN=0: keep every event so the test can check them all
+    e = dict(os.environ, REDIS_HOST="127.0.0.1", REDIS_PORT=str(port), EVENTS_MAXLEN="0", METRICS_PORT="0")
+    e.update(env)
     return subprocess.Popen([engine_bin], env=e, stderr=open(log_path, "w"))
 
 
@@ -163,3 +165,65 @@ def test_crash_between_publish_and_ack_then_restart(binaries, redis_port, tmp_pa
     strip = lambda ev: {k: v for k, v in ev.items() if k != "timestamp"}  # noqa: E731
     assert [strip(by_seq[s]) for s in sorted(by_seq)] == [strip(e) for e in expected]
     assert sorted(by_seq) == list(range(1, len(expected) + 1))   # no gaps
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_sigterm_drains_and_metrics(binaries, redis_port, tmp_path):
+    """SIGTERM mid-stream: exit 0, nothing left pending, and what was read
+    is fully published; /healthz and /metrics report sensible values."""
+    import signal
+    import urllib.request
+
+    engine_bin, _ = binaries
+    r = redis.Redis(port=redis_port)
+    _, orders = market_sim.simulate(n_symbols=3, n_ticks=3000, seed=9, anomaly_prob=0.01, return_orders=True)
+    # 10 copies: a backlog big enough that SIGTERM lands mid-stream (the
+    # repeats are rejected as duplicate ids, which still produces events)
+    pipe = r.pipeline(transaction=False)
+    for i, o in enumerate(orders * 10):
+        pipe.xadd("orders", {"data": json.dumps(o)})
+        if i % 10000 == 0:
+            pipe.execute()
+    pipe.execute()
+    last_id = r.xrevrange("orders", count=1)[0][0]
+
+    mport = _free_port()
+    p = start_engine(engine_bin, redis_port, tmp_path / "e.log", METRICS_PORT=str(mport))
+    base = f"http://127.0.0.1:{mport}"
+    deadline = time.time() + 15
+    while True:
+        try:
+            with urllib.request.urlopen(base + "/healthz", timeout=1) as resp:
+                assert resp.status == 200
+                break
+        except OSError:
+            assert time.time() < deadline, "healthz never became ready"
+            time.sleep(0.05)
+    body = urllib.request.urlopen(base + "/metrics", timeout=1).read().decode()
+    assert "# TYPE engine_orders_total counter" in body
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(timeout=15) == 0, (tmp_path / "e.log").read_text()
+    log = (tmp_path / "e.log").read_text()
+    assert "stopped cleanly" in log
+
+    g = {x["name"].decode(): x for x in r.xinfo_groups("orders")}["engine"]
+    assert g["last-delivered-id"] != last_id, "engine finished before SIGTERM; test did not stop it mid-stream"
+    assert g["pending"] == 0                       # everything read was acknowledged
+    # every acknowledged input's events are in the streams: seq has no gaps
+    seqs = sorted({json.loads(f[b"data"])["seq"] for s in ("trades", "order_events") for _, f in r.xrange(s)})
+    assert seqs == list(range(1, len(seqs) + 1))
+    # restart continues exactly where it stopped
+    p = start_engine(engine_bin, redis_port, tmp_path / "e2.log", METRICS_PORT="0")
+    try:
+        wait_caught_up(r)
+        time.sleep(0.3)
+    finally:
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=15) == 0
+    seqs = sorted(json.loads(f[b"data"])["seq"] for s in ("trades", "order_events") for _, f in r.xrange(s))
+    assert seqs == list(range(1, len(seqs) + 1))   # no gaps, no duplicates

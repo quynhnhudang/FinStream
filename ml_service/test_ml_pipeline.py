@@ -161,3 +161,24 @@ def test_trained_threshold_is_calibrated_on_clean_data():
     model, sc, meta = load_artifacts(DEFAULT_DIR)
     mse = Scorer(model, sc).mse_batch(X)
     assert (mse > meta["val_mse_percentiles"]["p99"]).mean() < 0.03
+
+
+def test_micro_batched_scoring_matches_one_by_one():
+    """score_batch (features in order, one forward pass per chunk) must give
+    the same MSEs as observe()/score() per event, for any chunk size."""
+    events = market_sim.simulate(n_symbols=2, n_ticks=400, seed=21, anomaly_prob=0.02)
+    stream = [("trades" if e["type"] == "trade" else "order_events", e) for e in events]
+    ref_scorer = Scorer.from_artifacts(DEFAULT_DIR)
+    ref = []
+    for kind, msg in stream:
+        if kind == "order_events":
+            ref_scorer.extractor.observe(msg)
+        else:
+            ref.append(ref_scorer.score(msg))
+    for max_batch in (1, 7, 256):
+        s = Scorer.from_artifacts(DEFAULT_DIR)
+        calls = []
+        got = s.score_batch(stream, max_batch=max_batch, on_forward=lambda n, t: calls.append(n))
+        assert [t for t, _ in got] == [m for k, m in stream if k == "trades"]
+        np.testing.assert_allclose([m for _, m in got], ref, rtol=1e-5, atol=1e-7)
+        assert max(calls) <= max_batch and sum(calls) == len(ref)

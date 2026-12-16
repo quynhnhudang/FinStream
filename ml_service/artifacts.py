@@ -8,6 +8,7 @@ Bundle layout (ml_service/artifacts/):
   metadata.json  version, feature order, training config + stats
 """
 import json
+import time
 import logging
 import os
 
@@ -88,3 +89,31 @@ class Scorer:
     def score(self, trade):
         vec = self.extractor.extract(trade)
         return float(self.mse_batch(vec)[0])
+
+    def score_batch(self, events, max_batch=256, on_forward=None):
+        """Micro-batched scoring of a seq-ordered run of engine events.
+
+        events: iterable of (stream, msg) with stream "trades" or
+        "order_events". Feature extraction is stateful, so it runs one event
+        at a time in the given order (order events update the per-trader
+        state, trades read it); only the model forward pass is batched, in
+        chunks of at most `max_batch` trades. Returns [(trade, mse)] in
+        order -- identical to calling observe()/score() one by one.
+
+        on_forward(n_rows, seconds) is called after each forward pass.
+        """
+        trades, vecs = [], []
+        for stream, msg in events:
+            if stream == "order_events":
+                self.extractor.observe(msg)
+            else:
+                trades.append(msg)
+                vecs.append(self.extractor.extract(msg))
+        mses = []
+        for i in range(0, len(vecs), max_batch):
+            chunk = np.stack(vecs[i:i + max_batch])
+            t0 = time.perf_counter()
+            mses.extend(float(m) for m in self.mse_batch(chunk))
+            if on_forward:
+                on_forward(len(chunk), time.perf_counter() - t0)
+        return list(zip(trades, mses))

@@ -1,0 +1,170 @@
+# CI for FinStream. Mirrors the local commands in README "Tests".
+name: ci
+
+on:
+  push:
+    branches: [main, improvements]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cpp:
+    name: C++ engine (Release + integration)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+      - name: Install redis-server + test deps
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q redis-server
+          pip install "redis>=5,<6" pytest "numpy>=1.26,<2"
+      - name: Cache CMake FetchContent downloads
+        uses: actions/cache@v4
+        with:
+          path: engine/build/_deps
+          key: fetchcontent-${{ runner.os }}-${{ hashFiles('engine/CMakeLists.txt') }}
+      - name: Build
+        run: |
+          cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build engine/build -j"$(nproc)"
+      - name: ctest (unit, randomized differential, SPSC stress, fuzz)
+        run: ctest --test-dir engine/build --output-on-failure
+      - name: Differential (C++ vs Python mirror) + crash/restart over Redis Streams
+        run: python -m pytest -q engine/test_differential.py engine/test_streams_restart.py
+      - name: Redis client pipelining
+        run: |
+          redis-server --port 6390 --save '' --daemonize yes
+          REDIS_PORT=6390 engine/build/test_redis_client
+
+  cpp-sanitizers:
+    name: C++ sanitizers (${{ matrix.sanitize }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitize: ["address,undefined", "thread"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+      - name: Install redis-server + test deps
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q redis-server
+          pip install "redis>=5,<6" pytest "numpy>=1.26,<2"
+      - name: Lower ASLR entropy (TSan cannot map its shadow memory with 32 random bits)
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Cache CMake FetchContent downloads
+        uses: actions/cache@v4
+        with:
+          path: engine/build-san/_deps
+          key: fetchcontent-san-${{ runner.os }}-${{ hashFiles('engine/CMakeLists.txt') }}
+      - name: Build
+        run: |
+          cmake -S engine -B engine/build-san -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFINSTREAM_SANITIZE=${{ matrix.sanitize }}
+          cmake --build engine/build-san -j"$(nproc)"
+      - name: ASan+UBSan unit tests + fuzz
+        if: matrix.sanitize == 'address,undefined'
+        run: |
+          engine/build-san/test_orderbook
+          engine/build-san/test_spsc_stress 500000
+          for s in 1 2 3; do engine/build-san/fuzz_protocol 1000000 $s; done
+      - name: TSan SPSC stress
+        if: matrix.sanitize == 'thread'
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: engine/build-san/test_spsc_stress 2000000
+      - name: Threaded engine under the sanitizer (crash/restart + SIGTERM tests)
+        env:
+          ENGINE_BIN: engine/build-san/engine
+          REPLAY_BIN: engine/build-san/replay
+          TSAN_OPTIONS: halt_on_error=1
+        run: python -m pytest -q engine/test_streams_restart.py
+
+  python:
+    name: Python (ml_service + data_gen)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            ml_service/requirements.txt
+            ml_service/requirements-dev.txt
+      - name: Install dependencies (CPU torch)
+        run: |
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r ml_service/requirements.txt -r ml_service/requirements-dev.txt
+      - name: Install redis-server; put Postgres binaries on PATH (stream + DB tests)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q redis-server
+          ls -d /usr/lib/postgresql/*/bin | tail -1 >> "$GITHUB_PATH"
+      - name: pytest
+        run: python -m pytest -q ml_service data_gen
+
+  frontend:
+    name: Frontend (vitest + build)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"   # the lockfile is written by npm 11
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npx vitest run
+      - run: npm run build
+
+  docker:
+    name: Docker Compose (build + smoke test)
+    runs-on: ubuntu-24.04
+    needs: [cpp, python, frontend]
+    env:
+      POSTGRES_PASSWORD: ci-postgres
+      GRAFANA_ADMIN_PASSWORD: ci-grafana
+      WS_AUTH_TOKEN: ci-token
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build all images (layer cache in GitHub Actions cache)
+        uses: docker/bake-action@v5
+        with:
+          files: docker-compose.yml
+          load: true
+          set: |
+            *.cache-from=type=gha
+            *.cache-to=type=gha,mode=max
+      - name: Start the stack and wait for every healthcheck
+        run: docker compose up -d --no-build --wait --wait-timeout 240
+      - name: Smoke test
+        run: |
+          sleep 20
+          curl -fsS localhost:8080/healthz
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/anomalies)" = 401
+          curl -fsS -H "Authorization: Bearer $WS_AUTH_TOKEN" "localhost:8080/api/anomalies?limit=1"
+          curl -fsS localhost:9090/api/v1/targets | python3 -c "import json,sys; t=json.load(sys.stdin)['data']['activeTargets']; print([(x['labels']['job'], x['health']) for x in t]); sys.exit(any(x['health'] != 'up' for x in t))"
+          curl -fsS localhost:8080/metrics | grep -E '^ml_trades_scored_total [1-9]'
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail 100
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

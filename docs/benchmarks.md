@@ -184,6 +184,56 @@ engine used pub/sub and was never measured), so this table has no "before"
 column. In the local e2e run the generator produces about 160 orders/s, far
 below these limits.
 
+## 5. ml_service inference: micro-batching, `bench_inference.py`
+
+Added in Phase 6. ml_service scores each polled stream batch at once.
+Features are still extracted one event at a time, in `seq` order, because
+they are stateful. All trades of the batch then go through one forward pass
+(chunks of at most `INFER_MAX_BATCH`, default 256). This benchmark times
+`Scorer.mse_batch` (robust scaling, autoencoder forward pass and MSE) on
+real feature vectors at different batch sizes, plus the full
+`Scorer.score_batch` path. torch 2.15.0 on CPU, Python 3.12.13, same
+machine as above.
+
+```sh
+cd ml_service && python bench_inference.py              # torch default: 4 intra-op threads
+cd ml_service && python bench_inference.py --threads 1
+```
+
+Forward pass only, default threads:
+
+| batch | p50 latency / batch | p99 latency / batch | p50 per trade | trades/s |
+|---|---|---|---|---|
+| 1 | 0.027 ms | 0.034 ms | 26.9 µs | 36,133 |
+| 8 | 0.028 ms | 0.033 ms | 3.5 µs | 282,220 |
+| 32 | 0.037 ms | 0.044 ms | 1.1 µs | 863,820 |
+| 128 | 0.049 ms | 0.054 ms | 0.4 µs | 2,558,109 |
+| 256 | 0.059 ms | 0.064 ms | 0.2 µs | 4,292,656 |
+| 512 | 0.079 ms | 0.380 ms | 0.2 µs | 5,145,618 |
+
+With `--threads 1` the results were within run-to-run noise (batch 256:
+0.060 ms p50, 4.24M trades/s), so this small model gains nothing from
+intra-op threads.
+
+The forward pass is dominated by fixed per-call overhead: one trade costs
+27 µs, while a batch of 256 costs 59 µs. Batching therefore cuts model
+cost per trade by more than 100×. **End to end, the gain is much smaller**,
+because per-event feature extraction (pure Python) costs about 88 µs per
+trade, counting the order events processed alongside:
+
+| end-to-end `score_batch` (56,426 events, 16,750 trades) | wall time (best of 3) | trades/s |
+|---|---|---|
+| `max_batch=1` (old per-trade path) | 1.96 s | 8,541 |
+| `max_batch=256` | 1.48 s | 11,295 |
+
+That is 1.32× end to end. Feature extraction is now the bottleneck of
+ml_service, at about 11k trades/s on one core. That is about 100× the
+live demo's trade rate, but it would be the next thing to optimize. The
+live histogram `ml_inference_seconds` (per forward pass) and
+`ml_inference_batch_size` show what happens in production. At the demo's
+rate most batches hold only a few trades, so latency stays near the
+batch-1 figure and no time is spent waiting to fill a batch.
+
 ## What is *not* measured here
 
 - **Linux numbers.** Everything above is macOS on Apple Silicon. The

@@ -2,8 +2,8 @@ import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import throttle from 'lodash/throttle'
 import CandlestickChart from './CandlestickChart.jsx'
 import MseStrip from './MseStrip.jsx'
+import { wsUrl } from './config'
 
-const WS_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:8765'
 const BUCKET_MS = 1000
 const MAX_CANDLES = 90
 const MAX_MSE_POINTS = 180
@@ -132,7 +132,7 @@ export default function App() {
     let reconnectTimer = null
 
     const open = () => {
-      ws = new WebSocket(WS_URL)
+      ws = new WebSocket(wsUrl())
       ws.onopen = () => {
         if (mountedRef.current) setConnected(true)
       }

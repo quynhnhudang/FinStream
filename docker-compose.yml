@@ -1,5 +1,20 @@
+# FinStream stack. Secrets and host ports come from .env (cp .env.example .env).
+#
+#   docker compose up --build
+#
+# Dashboard :3000, ml_service WebSocket :8765 + REST :8080, Prometheus :9090,
+# Grafana :3001 (dashboard "FinStream" is provisioned). Redis and Postgres
+# are published on 127.0.0.1 only.
+#
+# Every long-running service has a healthcheck and `restart: unless-stopped`,
+# and handles SIGTERM (stop_grace_period covers draining).
+
+x-restart: &restart
+  restart: unless-stopped
+
 services:
   redis:
+    <<: *restart
     image: redis:7-alpine
     # The streams are the system of record (the engine rebuilds its book by
     # replaying "orders"), so persist them: AOF, fsync every second.
@@ -7,7 +22,7 @@ services:
     volumes:
       - redisdata:/data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -15,34 +30,48 @@ services:
       retries: 10
 
   postgres:
+    <<: *restart
     image: postgres:16-alpine
     environment:
-      POSTGRES_DB: finstream
-      POSTGRES_USER: finstream
-      POSTGRES_PASSWORD: finstream_dev
+      POSTGRES_DB: ${POSTGRES_DB:-finstream}
+      POSTGRES_USER: ${POSTGRES_USER:-finstream}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - pgdata:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U finstream -d finstream"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 3s
       timeout: 2s
       retries: 10
 
   engine:
+    <<: *restart
     build: ./engine
+    image: finstream/engine:local
     depends_on:
       redis:
         condition: service_healthy
     environment:
       REDIS_HOST: redis
       REDIS_PORT: 6379
-    restart: unless-stopped
+      METRICS_PORT: 9100
+    stop_grace_period: 15s
+    healthcheck:
+      # 200 once startup recovery (book rebuild) has finished
+      test: ["CMD", "bash", "-c",
+             "exec 3<>/dev/tcp/127.0.0.1/9100 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
 
   ml_service:
+    <<: *restart
     build: ./ml_service
+    image: finstream/ml-service:local
     depends_on:
       redis:
         condition: service_healthy
@@ -52,18 +81,29 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       WS_PORT: 8765
-      DATABASE_URL: postgresql://finstream:finstream_dev@postgres:5432/finstream
+      HTTP_PORT: 8080
+      DATABASE_URL: postgresql://${POSTGRES_USER:-finstream}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-finstream}
+      WS_AUTH_TOKEN: ${WS_AUTH_TOKEN:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
     ports:
-      - "8765:8765"
-    restart: unless-stopped
+      - "${WS_HOST_PORT:-8765}:8765"
+      - "${API_HOST_PORT:-8080}:8080"
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request,sys; sys.exit(urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status != 200)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
 
   data_gen:
+    <<: *restart
     build: ./data_gen
+    image: finstream/data-gen:local
     depends_on:
-      redis:
-        condition: service_healthy
       engine:
-        condition: service_started
+        condition: service_healthy
     environment:
       REDIS_HOST: redis
       REDIS_PORT: 6379
@@ -71,18 +111,59 @@ services:
       TICK_INTERVAL_S: "0.2"
       INJECT_ANOMALIES: "true"
       ANOMALY_PROB: "0.005"
-    restart: unless-stopped
 
   frontend:
+    <<: *restart
+    image: finstream/frontend:local
     build:
       context: ./frontend
       args:
-        VITE_WS_URL: ws://localhost:8765
+        VITE_WS_URL: ${PUBLIC_WS_URL:-ws://localhost:8765}
+        VITE_API_URL: ${PUBLIC_API_URL:-http://localhost:8080}
+        VITE_WS_TOKEN: ${WS_AUTH_TOKEN:-}
     depends_on:
-      - ml_service
+      ml_service:
+        condition: service_healthy
     ports:
-      - "3000:80"
+      - "${DASHBOARD_HOST_PORT:-3000}:80"
+
+  prometheus:
+    <<: *restart
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "${PROMETHEUS_HOST_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  grafana:
+    <<: *restart
+    image: grafana/grafana:11.2.2
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env (see .env.example)}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "${GRAFANA_HOST_PORT:-3001}:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
 
 volumes:
   pgdata:
   redisdata:
+  promdata:
+  grafanadata:

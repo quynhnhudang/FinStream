@@ -15,8 +15,17 @@
 // byte-identical to the originals, same "seq" included; consumers drop
 // duplicates by seq.
 //
+// Shutdown: SIGTERM/SIGINT stop the ingest thread; the matching thread
+// finishes everything already read, the publisher writes and acknowledges
+// it, then the process exits 0. Anything read from Redis but not yet
+// acknowledged would simply be redelivered on the next start.
+//
+// Metrics: Prometheus text on :METRICS_PORT/metrics (default 9100, 0 = off),
+// health on /healthz (200 once startup recovery is done). See Metrics.h.
+//
 // All matching logic lives in Engine.h.
 #include <atomic>
+#include <csignal>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -25,6 +34,7 @@
 #include <thread>
 #include <vector>
 #include "Engine.h"
+#include "Metrics.h"
 #include "OutEvent.h"
 #include "Protocol.h"
 #include "RedisClient.h"
@@ -34,6 +44,9 @@
 namespace {
 
 using streams::StreamId;
+
+std::atomic<bool> g_stop{false};   // set by SIGTERM / SIGINT
+extern "C" void onSignal(int) { g_stop.store(true); }
 
 std::string envStr(const char* name, const char* dflt) {
     const char* v = std::getenv(name);
@@ -96,6 +109,11 @@ int run() {
     // Price band of the flat order book arrays; orders outside it are rejected.
     const uint64_t minTick = envTicks("ENGINE_MIN_PRICE", OrderBook::kDefaultMinTick);
     const uint64_t maxTick = envTicks("ENGINE_MAX_PRICE", OrderBook::kDefaultMaxTick);
+    const int metricsPort = int(envUint("METRICS_PORT", 9100));
+
+    std::signal(SIGTERM, onSignal);
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGPIPE, SIG_IGN);   // a dropped connection becomes an error, not a kill
 
     std::cerr << "[engine] redis " << redisHost << ":" << redisPort << ", input stream '" << ordersStream
               << "' group '" << group << "', price band " << protocol::price(minTick) << "-"
@@ -108,7 +126,13 @@ int run() {
 
     auto inQ = std::make_unique<InQueue>();     // heap: too big for the stack
     auto outQ = std::make_unique<OutQueue>();
-    std::atomic<uint64_t> malformed{0};
+    std::atomic<bool> ingestDone{false}, matchingDone{false};
+    EngineMetrics metrics;
+    metrics.inQueueDepth = [&] { return inQ->size(); };
+    metrics.outQueueDepth = [&] { return outQ->size(); };
+    std::unique_ptr<MetricsServer> metricsServer;
+    if (metricsPort > 0) metricsServer = std::make_unique<MetricsServer>(metrics, metricsPort, g_stop);
+    auto& malformed = metrics.malformed;
 
     // ---------------- publisher ----------------
     std::thread publisher = guardedThread("publisher", [&]() {
@@ -136,15 +160,18 @@ int run() {
                     pubClient.appendArg(std::string_view(idBuf, size_t(n)));
                 }
                 acked += acks.size();
+                metrics.acked.store(acked, std::memory_order_relaxed);
                 acks.clear();
             }
             pubClient.flush();
         };
+        uint64_t published = 0;
 
         while (true) {
             auto ev = outQ->pop();
             if (!ev) {
                 flushAll();   // nothing queued: push out what we have
+                if (matchingDone.load() && outQ->empty()) break;   // shutdown: all drained
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
@@ -155,6 +182,7 @@ int run() {
                 std::string json = ev->toJson();
                 if (capped) pubClient.append({"XADD", stream, "MAXLEN", "~", eventsMaxlen, "*", "data", json});
                 else pubClient.append({"XADD", stream, "*", "data", json});
+                metrics.published.store(++published, std::memory_order_relaxed);
             }
             if (pubClient.pending() >= 256 || pubClient.bufferedBytes() >= (1 << 16) || acks.size() >= 4096)
                 flushAll();
@@ -208,13 +236,25 @@ int run() {
         }
         std::cerr << "[engine] recovery: replayed " << replayed << " acknowledged entries silently, "
                   << "reprocessed " << reprocessed << " pending; seq=" << engine.lastSeq() << "\n";
+        metrics.recoveryReplayed.store(replayed);
+        metrics.recoveryReprocessed.store(reprocessed);
     }
+    auto updateMetrics = [&] {
+        const auto& s = engine.stats();
+        metrics.orders.store(s.messages, std::memory_order_relaxed);
+        metrics.fills.store(s.fills, std::memory_order_relaxed);
+        metrics.rejects.store(s.rejects, std::memory_order_relaxed);
+        metrics.lastSeq.store(engine.lastSeq(), std::memory_order_relaxed);
+    };
+    updateMetrics();
+    metrics.ready.store(true);
 
     // ---------------- ingest ----------------
     std::thread ingest = guardedThread("ingest", [&]() {
-        while (true) {
+        while (!g_stop.load()) {
+            // short BLOCK so a stop request is noticed within ~0.5 s
             RedisReply r = readClient.command({"XREADGROUP", "GROUP", group, consumer, "COUNT", "512",
-                                               "BLOCK", "2000", "STREAMS", ordersStream, ">"});
+                                               "BLOCK", "500", "STREAMS", ordersStream, ">"});
             if (r.isError()) throw RedisError("XREADGROUP: " + r.str);
             if (r.isNil()) continue;   // timeout
             for (const auto& stream : r.elements) {
@@ -232,6 +272,7 @@ int run() {
                 }
             }
         }
+        ingestDone.store(true);
     });
 
     // ---------------- matching ----------------
@@ -239,11 +280,13 @@ int run() {
     while (true) {
         auto in = inQ->pop();
         if (!in) {
+            if (ingestDone.load() && inQ->empty()) break;   // shutdown: everything read is processed
             std::this_thread::sleep_for(std::chrono::microseconds(50));
             continue;
         }
         if (in->ok) engine.process(in->msg, in->id.ms, sink);
         inputDone(in->id);
+        updateMetrics();
 
         auto now = std::chrono::steady_clock::now();
         if (now - lastReport > std::chrono::seconds(5)) {
@@ -255,6 +298,12 @@ int run() {
             lastReport = now;
         }
     }
+    matchingDone.store(true);
+    ingest.join();
+    publisher.join();   // returns after the final write + XACK
+    std::cerr << "[engine] stopped cleanly: messages=" << engine.stats().messages << " seq=" << engine.lastSeq()
+              << " acked=" << metrics.acked.load() << "\n";
+    return 0;
 }
 
 }  // namespace

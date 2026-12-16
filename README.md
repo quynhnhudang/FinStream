@@ -1,8 +1,8 @@
 # FinStream — High-Frequency Trade Reconciliation
 
 Trading sim + anomaly detection: C++ matching engine, PyTorch autoencoder,
-Merton jump-diffusion data generator, React/Canvas dashboard, Docker Compose
-for the plumbing (Redis + Postgres).
+Merton jump-diffusion data generator, React/Canvas dashboard. Docker Compose
+runs the whole stack: Redis Streams, Postgres, Prometheus and Grafana.
 
 ```
  data_gen (Python)          engine (C++)              ml_service (Python)          frontend (React)
@@ -15,7 +15,10 @@ for the plumbing (Redis + Postgres).
           new/cancel/modify      stream "trades" ◄───────────┤                          │
           + trader id            stream "order_events" ◄─────┘                          │
                                  (ack/cancel/modify/reject)  └── WebSocket :8765 ────────┘
+                                                             ├── REST :8080 /api/anomalies
                                                              └── Postgres (anomaly log)
+ engine :9100/metrics ─┐
+ ml_service :8080/metrics ─┴──► Prometheus :9090 ──► Grafana :3001 (provisioned dashboard)
 ```
 
 ### Wire format
@@ -105,12 +108,21 @@ rejected with `price_out_of_range`.
   - `train.py`, `evaluate.py`, `dataset.py` — offline training/evaluation.
   - `artifacts/` — the committed trained bundle (`model.pt`, `scaler.json`,
     `metadata.json`).
-  - `service.py` — stream consumer → scoring → WebSocket broadcast →
-    Postgres logging. `streams.py` — consumer-group reader with pending
-    recovery, seq de-duplication and seq-ordered merging of the two streams.
+  - `service.py` — stream consumer → micro-batched scoring → WebSocket
+    broadcast → Postgres logging. `streams.py` — consumer-group reader with
+    pending recovery, seq de-duplication and seq-ordered merging of the two
+    streams. `api.py` — REST, health and metrics (aiohttp). `db.py` —
+    anomaly writer with retry/backoff, and the REST query builder.
+    `metrics.py` — Prometheus metrics. `bench_inference.py` — inference
+    latency/throughput vs batch size.
 - `frontend/` — React dashboard, canvas-rendered candles + volume + an
   MSE/threshold strip, WebSocket client with throttled updates.
 - `db/init.sql` — Postgres schema for the anomaly log.
+- `monitoring/` — Prometheus scrape config, Grafana datasource + dashboard
+  provisioning (`grafana/dashboards/finstream.json`).
+- `.github/workflows/ci.yml` — CI: C++ (Release + ASan/UBSan + TSan),
+  Python, frontend, Docker Compose build + smoke test.
+- `.env.example` — every secret and host port Compose reads; copy to `.env`.
 - `scripts/e2e_local.sh` — local end-to-end smoke test (no Docker); scores
   the live run against the generator's labels with `scripts/live_eval.py`
   and checks stream seq continuity with `scripts/stream_check.py`.
@@ -207,12 +219,41 @@ flagged only ~2% of trades with recall ~0.06.
 
 ## Running it
 
-Docker (once you've got a daemon running locally):
+Docker:
 ```bash
+cp .env.example .env     # then change the passwords and the token
 docker compose up --build
 ```
-Dashboard at http://localhost:3000, ML service WebSocket at :8765, Postgres
-at :5432, Redis at :6379.
+- Dashboard: http://localhost:3000
+- ml_service: WebSocket :8765 (`?token=`), REST :8080 (`/api/anomalies`,
+  `/healthz`, `/metrics`)
+- Prometheus: http://localhost:9090
+- Grafana: http://localhost:3001, logging in with the `GRAFANA_ADMIN_*` values
+  from `.env`; the "FinStream" folder holds the dashboard
+- Redis :6379 and Postgres :5432, on 127.0.0.1 only
+
+Compose refuses to start without `POSTGRES_PASSWORD` and
+`GRAFANA_ADMIN_PASSWORD`. Every host port can be changed in `.env`. Every
+service has a healthcheck and `restart: unless-stopped`. Startup order
+follows health: Redis and Postgres, then engine and ml_service, then the
+generator and dashboard. The engine reports healthy only after its startup
+book rebuild. `docker compose stop` is graceful: the engine drains and acks,
+ml_service commits its batch and flushes queued anomaly rows, and the
+generator stops between ticks.
+
+Verified locally with Docker Desktop on arm64 (project name `fsimprove`,
+host ports remapped via an env file), not on an x86 host:
+
+- all 8 services became healthy within about 20s;
+- Prometheus scraped both targets, and the provisioned Grafana dashboard
+  and datasource loaded;
+- `/api/anomalies` returned 401 without the token and rows with it, and the
+  WebSocket refused clients without a token;
+- `docker compose restart engine` and `restart ml_service` stopped cleanly
+  and resumed at the right `seq`;
+- restarting the generator twice caused no duplicate order ids.
+
+The CI workflow itself hasn't run on GitHub.
 
 Without Docker (macOS/Linux):
 ```bash
@@ -224,9 +265,9 @@ cmake --build engine/build -j
 REDIS_HOST=127.0.0.1 REDIS_PORT=6379 ./engine/build/engine     # optional: ENGINE_MIN_PRICE / ENGINE_MAX_PRICE
 
 cd ml_service
-REDIS_HOST=127.0.0.1 REDIS_PORT=6379 WS_PORT=8765 \
+REDIS_HOST=127.0.0.1 REDIS_PORT=6379 WS_PORT=8765 HTTP_PORT=8080 \
   DATABASE_URL=postgresql://user:pass@localhost:5432/finstream \
-  ../.venv/bin/python service.py
+  ../.venv/bin/python service.py      # WS_AUTH_TOKEN unset = open (logs a warning)
 
 cd data_gen
 REDIS_HOST=127.0.0.1 REDIS_PORT=6379 SYMBOLS=AAPL,MSFT,TSLA ../.venv/bin/python generator.py
@@ -248,8 +289,67 @@ most trades involve an injected order and the feed is all alarms), `SEED`,
 Engine env: `REDIS_HOST`, `REDIS_PORT`, `ENGINE_MIN_PRICE` / `ENGINE_MAX_PRICE`
 (0.01 / 2000.00), `EVENTS_MAXLEN` (100000, approximate cap on `trades` and
 `order_events`; 0 = unbounded), `ENGINE_GROUP` / `ENGINE_CONSUMER`
-(`engine` / `engine-1`). ml_service env adds `ML_GROUP` / `ML_CONSUMER`
-(`ml_service` / `ml-1`).
+(`engine` / `engine-1`), `METRICS_PORT` (9100; 0 = off).
+
+ml_service env: `REDIS_HOST`, `REDIS_PORT`, `DATABASE_URL`, `WS_PORT` (8765),
+`HTTP_PORT` (8080), `WS_AUTH_TOKEN` (empty = no auth), `ALLOWED_ORIGINS`
+(`http://localhost:3000,http://localhost:5173`), `INFER_MAX_BATCH` (256),
+`ML_GROUP` / `ML_CONSUMER` (`ml_service` / `ml-1`), `ARTIFACT_DIR`, and the
+`EMA_*` threshold settings below.
+
+### REST: historical anomalies
+
+```
+GET /api/anomalies?symbol=AAPL,MSFT&since=2026-12-16T00:00:00Z&until=1797440000000&min_mse=1.5&trader=7&limit=50
+Authorization: Bearer <WS_AUTH_TOKEN>        (or ?token=...)
+→ {"items": [{"id", "symbol", "price", "quantity", "mse", "threshold", "detected_at",
+              "timestamp", "resting_order_id", "incoming_order_id", "resting_trader",
+              "incoming_trader", "seq"}, ...],
+   "next_cursor": "..." | null}
+```
+Results are newest first. Pass `cursor=<next_cursor>` for the next page;
+this is keyset pagination on `(detected_at, id)`, so it stays stable while
+new rows arrive. `since` and `until` take ISO-8601 or epoch milliseconds,
+`limit` is 1–500 (default 100), and a bad parameter returns 400 with a
+message.
+
+### Monitoring
+
+The engine serves `:9100/metrics` and `/healthz`. ml_service serves
+`:8080/metrics` and `/healthz`.
+
+- Engine metrics: `engine_orders_total`, `engine_fills_total`,
+  `engine_rejects_total`, `engine_malformed_total`,
+  `engine_events_published_total`, `engine_inputs_acked_total`,
+  `engine_input_queue_depth`, `engine_output_queue_depth`,
+  `engine_last_seq`, `engine_ready`, `engine_recovery_*`.
+- ml_service metrics: `ml_inference_seconds` and `ml_inference_batch_size`
+  (histograms), `ml_pipeline_latency_seconds` (engine trade timestamp to
+  broadcast), `ml_trades_scored_total`, `ml_anomalies_total{symbol}`,
+  `ml_ws_clients`, `ml_ws_rejected_total`,
+  `ml_stream_entries_skipped_total`, and `ml_db_*` (connected, queue depth,
+  write errors, dropped rows).
+
+The Grafana dashboard plots orders/s and fills/s, queue depth, inference
+p50/p99, trade-to-dashboard latency, anomalies per minute by symbol, and
+the Postgres writer's state.
+
+### Security
+
+- Secrets (Postgres password, WebSocket/API token, Grafana admin password)
+  live in `.env`, which is git-ignored. `.env.example` documents them.
+- WebSocket: a browser `Origin` must be listed in `ALLOWED_ORIGINS`
+  (otherwise 403), and when `WS_AUTH_TOKEN` is set the client must pass
+  `?token=` (otherwise 401). Clients without an `Origin` header, such as
+  scripts, pass the origin check but still need the token.
+- REST `/api/*`: bearer token (or `?token=`), and CORS only for
+  `ALLOWED_ORIGINS`. `/healthz` and `/metrics` are unauthenticated, for the
+  container network.
+- **Limit:** the dashboard is a static bundle, so its token is compiled into
+  the JavaScript (`VITE_WS_TOKEN`) and anyone who can load the page can read
+  it. It keeps out clients that never saw the page. It is not per-user
+  authentication; that would need a login flow issuing short-lived tokens.
+  There's also no TLS in this stack (use a reverse proxy).
 
 ## Delivery guarantees
 
@@ -301,7 +401,13 @@ so the restart test covers that case deterministically.
 "recall": 0.471, "event_recall": {"fat_finger": "1/1", "off_market": "1/2",
 "spoofing": "1/1", "wash_trading": "1/1"}}` (one 50s run, so only a handful
 of events). At the demo anomaly rate, precision is low: the EMA threshold
-flags ~8% of trades while only ~0.5% are anomalous.
+flags roughly 8–13% of trades while only ~0.5% are anomalous. That range
+is measured: 8.5% in a 40s local e2e run, and 11.7–13.1% over 2–4 minute
+windows of the Docker Compose stack once it had been up for 5 minutes.
+Each injected event produces bursts of flagged trades, so short windows
+vary a lot. Right after an ml_service restart (fresh thresholds and
+feature history) it ran higher: 20% over the first half of one 6-minute
+run.
 
 ## Tests
 
@@ -312,7 +418,9 @@ cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release && cmake --build engi
 .venv/bin/python -m pytest -q engine/test_differential.py   # C++ engine == Python mirror, event for event
 .venv/bin/python -m pytest -q engine/test_streams_restart.py  # crash between publish and ack, restart
 REDIS_PORT=6390 ./engine/build/test_redis_client            # needs a live redis on that port
-cd ml_service && ../.venv/bin/python -m pytest -q   # includes test_streams.py (needs redis-server)
+cd ml_service && ../.venv/bin/python -m pytest -q   # streams (needs redis-server), API/WS auth,
+                                                    # Postgres writer + pagination (needs initdb/pg_ctl)
+.venv/bin/python -m pytest -q data_gen              # restart-safe order ids (needs redis-server)
 cd frontend && npm install && npx vitest run
 ```
 
@@ -352,7 +460,7 @@ Measured on an Apple M5 laptop. Commands, per-run spread and caveats are in
 - Wash trading is modeled as the *same* trader id on both sides. Collusion
   across accounts is out of scope.
 - The EMA threshold's operating point is worse than the static p99 cutoff
-  (F1 ~0.48 vs ~0.66 in evaluation), and live it flags ~8% of trades. A
+  (F1 ~0.48 vs ~0.66 in evaluation), and live it flags roughly 8–13% of trades. A
   static cutoff cannot adapt to a regime change, though, so the service
   keeps the EMA.
 - On pool exhaustion (65,536 resting orders per symbol) new resting orders
@@ -376,6 +484,12 @@ Measured on an Apple M5 laptop. Commands, per-run spread and caveats are in
   symbol is first seen. Orders outside the range are rejected, not queued.
 - Malformed messages are dropped (counted in the log), not answered with a
   reject: without a parsed id there is nothing to address the reject to.
-- Docker Compose as a whole has not been run in this change. The engine
-  image was built with `docker build`, and the local pipeline was verified
-  with `scripts/e2e_local.sh`.
+- ml_service feature extraction is pure Python, at about 88 µs per trade
+  (order events included), which caps one ml_service at about 11k trades/s.
+  Micro-batching made the model itself negligible (docs/benchmarks.md §5).
+- If Postgres is down for longer than about 10,000 anomalies, the oldest
+  queued rows are dropped (counted in `ml_db_dropped_total`). Rows still
+  queued when ml_service is killed (rather than stopped) are lost from the
+  database, though they were already broadcast live.
+- Restarting ml_service resets the per-symbol EMA thresholds and feature
+  history, so the flag rate runs high for a while after a restart.

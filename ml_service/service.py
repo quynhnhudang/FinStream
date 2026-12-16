@@ -1,29 +1,37 @@
 """
-Consumes the engine's Redis streams "trades" and "order_events" (consumer
-group ML_GROUP, see streams.py), scores each trade with the autoencoder,
-flags anomalies via the EMA threshold, and pushes trades out over WebSocket
-for the dashboard. Anomalies also get written to Postgres (idempotently,
-keyed by the engine's seq). Order events (ack/cancel/modify) are not
-scored; they feed the per-trader order-level features. Entries are
-acknowledged only after they have been handled, and the two streams are
-merged back into engine order by seq.
+ml_service: scores the engine's trades and serves the dashboard.
+
+  Redis streams "trades" + "order_events"   (consumer group ML_GROUP, streams.py)
+      -> micro-batched scoring               (Scorer.score_batch: features in seq
+                                              order, one forward pass per batch)
+      -> per-symbol EMA threshold            (autoencoder.EMAThreshold)
+      -> WebSocket broadcast  :WS_PORT       (token + origin checked)
+      -> Postgres anomaly log                (db.AnomalyWriter, retried w/ backoff)
+  HTTP :HTTP_PORT  /api/anomalies, /healthz, /metrics   (api.py)
+
+Entries are acknowledged only after they have been handled (at-least-once,
+README "Delivery guarantees"). SIGTERM/SIGINT: finish and acknowledge the
+current batch, close WebSocket clients, flush queued anomaly rows (up to
+5 s), exit 0.
 """
 import asyncio
 import json
-import os
 import logging
+import os
+import signal
+import time
+from urllib.parse import parse_qs, urlparse
 
 import redis
 import websockets
+from aiohttp import web
 
+import metrics
+from api import make_app, token_ok
 from artifacts import DEFAULT_DIR, Scorer
 from autoencoder import EMAThreshold
+from db import AnomalyWriter, Backoff, anomaly_row
 from streams import StreamConsumer
-
-try:
-    import asyncpg
-except ImportError:
-    asyncpg = None
 
 logging.basicConfig(level=logging.INFO, format="[ml_service] %(message)s")
 log = logging.getLogger(__name__)
@@ -31,102 +39,153 @@ log = logging.getLogger(__name__)
 REDIS_HOST = os.getenv("REDIS_HOST", "127.0.0.1")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 WS_PORT = int(os.getenv("WS_PORT", "8765"))
+HTTP_PORT = int(os.getenv("HTTP_PORT", "8080"))
 DATABASE_URL = os.getenv("DATABASE_URL")
 ARTIFACT_DIR = os.getenv("ARTIFACT_DIR", DEFAULT_DIR)
 ML_GROUP = os.getenv("ML_GROUP", "ml_service")
 ML_CONSUMER = os.getenv("ML_CONSUMER", "ml-1")
+INFER_MAX_BATCH = int(os.getenv("INFER_MAX_BATCH", "256"))
+# Shared secret for WebSocket + /api (empty = open, for local development).
+WS_AUTH_TOKEN = os.getenv("WS_AUTH_TOKEN", "")
+# Browser origins allowed to connect (WebSocket Origin check + CORS).
+ALLOWED_ORIGINS = {o.strip() for o in os.getenv(
+    "ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:5173").split(",") if o.strip()}
 
-CONNECTED_CLIENTS = set()
+
+class State:
+    """Shared between the consumer loop, the WebSocket server and the API."""
+
+    def __init__(self, token=WS_AUTH_TOKEN, allowed_origins=ALLOWED_ORIGINS):
+        self.token = token
+        self.allowed_origins = allowed_origins
+        self.writer = None
+        self.last_poll = time.monotonic()
+        self.clients = set()
 
 
-async def broadcast(message):
-    if not CONNECTED_CLIENTS:
-        return
-    payload = json.dumps(message)
-    stale = []
-    for ws in CONNECTED_CLIENTS:
+# ------------------------------------------------------------------ WebSocket
+
+def ws_check(state):
+    """websockets process_request hook: refuse bad origins and tokens before
+    the upgrade. Clients without an Origin header (scripts, not browsers)
+    pass the origin check; the token still applies to them."""
+
+    async def process_request(path, headers):
+        origin = headers.get("Origin")
+        if origin is not None and origin not in state.allowed_origins:
+            metrics.WS_REJECTED.inc()
+            return 403, [("Content-Type", "text/plain")], b"origin not allowed\n"
+        token = parse_qs(urlparse(path).query).get("token", [None])[0]
+        if not token_ok(state.token, token):
+            metrics.WS_REJECTED.inc()
+            return 401, [("Content-Type", "text/plain")], b"unauthorized\n"
+        return None
+
+    return process_request
+
+
+def ws_handler(state):
+    async def handler(websocket):
+        state.clients.add(websocket)
+        metrics.WS_CLIENTS.set(len(state.clients))
+        log.info(f"dashboard client connected ({len(state.clients)} total)")
         try:
-            await ws.send(payload)
-        except websockets.ConnectionClosed:
-            stale.append(ws)
-    for ws in stale:
-        CONNECTED_CLIENTS.discard(ws)
+            async for _ in websocket:   # clients don't send anything we use
+                pass
+        finally:
+            state.clients.discard(websocket)
+            metrics.WS_CLIENTS.set(len(state.clients))
+            log.info(f"dashboard client disconnected ({len(state.clients)} total)")
+
+    return handler
 
 
-async def ws_handler(websocket):
-    CONNECTED_CLIENTS.add(websocket)
-    log.info(f"dashboard client connected ({len(CONNECTED_CLIENTS)} total)")
-    try:
-        async for _ in websocket:
-            pass
-    finally:
-        CONNECTED_CLIENTS.discard(websocket)
-        log.info(f"dashboard client disconnected ({len(CONNECTED_CLIENTS)} total)")
-
-
-async def log_anomaly_to_db(pool, trade, mse, threshold):
-    if pool is None:
+def broadcast(state, messages):
+    """websockets.broadcast() never waits on a slow client: it skips clients
+    whose send buffer is full instead of stalling the scoring loop."""
+    if not state.clients:
         return
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """INSERT INTO anomalies (symbol, price, quantity, mse, threshold, detected_at,
-                                      resting_order_id, incoming_order_id,
-                                      resting_trader, incoming_trader, seq)
-               VALUES ($1, $2, $3, $4, $5, to_timestamp($6 / 1000.0), $7, $8, $9, $10, $11)
-               ON CONFLICT (seq, detected_at) DO NOTHING""",
-            trade["symbol"], float(trade["price"]), int(trade["quantity"]),
-            mse, threshold, trade["timestamp"],
-            trade.get("resting_order_id"), trade.get("incoming_order_id"),
-            trade.get("resting_trader"), trade.get("incoming_trader"), trade.get("seq"),
-        )
+    for m in messages:
+        websockets.broadcast(state.clients, json.dumps(m))
 
 
-async def redis_consumer_loop(scorer, thresholds, db_pool, loop):
-    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
-    consumer = StreamConsumer(r, group=ML_GROUP, consumer=ML_CONSUMER)
-    log.info(f"consuming streams 'trades' + 'order_events' as {ML_GROUP}/{ML_CONSUMER} "
-             f"at {REDIS_HOST}:{REDIS_PORT} (resuming after seq {consumer.committed})")
+# ------------------------------------------------------------------ scoring
 
-    while True:
-        batch = await loop.run_in_executor(None, consumer.poll)
-        for item in batch.items:
-            if item.stream == "order_events":
-                scorer.extractor.observe(item.msg)
-            else:
-                await handle_trade(item.msg, scorer, thresholds, db_pool)
-        await loop.run_in_executor(None, consumer.commit, batch)
-
-
-async def handle_trade(msg, scorer, thresholds, db_pool):
-    trade = msg
-    symbol = trade["symbol"]
-    mse = scorer.score(trade)  # features -> trained scaler -> autoencoder MSE
-
-    ema = thresholds[symbol]
-    is_anomaly, threshold = ema.update_and_check(mse, trade.get("timestamp"))
-
-    await broadcast({
+def trade_message(trade, mse, threshold, is_anomaly, trained):
+    return {
         "type": "trade",
         "seq": trade.get("seq"),
-        "symbol": symbol,
+        "symbol": trade["symbol"],
         "price": trade["price"],
         "quantity": trade["quantity"],
         "timestamp": trade["timestamp"],
         "mse": mse,
         "threshold": None if threshold == float("inf") else threshold,
         "is_anomaly": is_anomaly,
-        "model_trained": scorer.trained,
+        "model_trained": trained,
         "side": trade.get("side"),
         "resting_order_id": trade.get("resting_order_id"),
         "incoming_order_id": trade.get("incoming_order_id"),
         "resting_trader": trade.get("resting_trader"),
         "incoming_trader": trade.get("incoming_trader"),
-    })
+    }
 
-    if is_anomaly:
-        log.info(f"ANOMALY {symbol} price={trade['price']} mse={mse:.4f} > {threshold:.4f}")
-        await log_anomaly_to_db(db_pool, trade, mse, threshold)
 
+def handle_batch(state, scorer, thresholds, batch):
+    """Score one polled batch and fan the results out. Returns the messages."""
+    def on_forward(n, seconds):
+        metrics.INFERENCE_SECONDS.observe(seconds)
+        metrics.INFERENCE_BATCH_SIZE.observe(n)
+
+    scored = scorer.score_batch([(it.stream, it.msg) for it in batch.items],
+                                max_batch=INFER_MAX_BATCH, on_forward=on_forward)
+    out = []
+    now_ms = time.time() * 1000
+    for trade, mse in scored:
+        symbol = trade["symbol"]
+        is_anomaly, threshold = thresholds[symbol].update_and_check(mse, trade.get("timestamp"))
+        out.append(trade_message(trade, mse, threshold, is_anomaly, scorer.trained))
+        metrics.TRADES_SCORED.inc()
+        metrics.PIPELINE_LATENCY_SECONDS.observe(max(0.0, (now_ms - trade["timestamp"]) / 1000.0))
+        if is_anomaly:
+            metrics.ANOMALIES.labels(symbol=symbol).inc()
+            log.info(f"ANOMALY {symbol} price={trade['price']} mse={mse:.4f} > {threshold:.4f}")
+            if state.writer:
+                state.writer.submit(anomaly_row(trade, mse, threshold))
+    broadcast(state, out)
+    metrics.DUPLICATES_SKIPPED.inc(sum(len(v) for v in batch.skipped.values()))
+    return out
+
+
+async def consumer_loop(state, scorer, thresholds, stop, r=None):
+    loop = asyncio.get_running_loop()
+    r = r or redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+    backoff = Backoff()
+    consumer = None
+    while not stop.is_set():
+        try:
+            if consumer is None:
+                consumer = await loop.run_in_executor(
+                    None, lambda: StreamConsumer(r, group=ML_GROUP, consumer=ML_CONSUMER))
+                log.info(f"consuming 'trades' + 'order_events' as {ML_GROUP}/{ML_CONSUMER} "
+                         f"(resuming after seq {consumer.committed})")
+            batch = await loop.run_in_executor(None, consumer.poll)
+            state.last_poll = time.monotonic()
+            handle_batch(state, scorer, thresholds, batch)
+            await loop.run_in_executor(None, consumer.commit, batch)
+            backoff.reset()
+        except redis.RedisError as e:
+            # Uncommitted entries stay pending and are redelivered after reconnecting.
+            delay = backoff.next_delay()
+            log.warning(f"redis error ({e.__class__.__name__}: {e}); retrying in {delay:.1f}s")
+            consumer = None
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+
+
+# ------------------------------------------------------------------ main
 
 async def main():
     # Loads model + scaler from ARTIFACT_DIR; logs a loud warning and falls
@@ -139,21 +198,34 @@ async def main():
             self[key] = EMAThreshold.from_env(fallback_threshold=scorer.static_cutoff)
             return self[key]
 
-    thresholds = DefaultThresholds()
+    state = State()
+    if not state.token:
+        log.warning("WS_AUTH_TOKEN is not set: WebSocket and /api are open to anyone who can reach them")
+    state.writer = AnomalyWriter(DATABASE_URL)
+    state.writer.start()
 
-    db_pool = None
-    if DATABASE_URL and asyncpg is not None:
-        try:
-            db_pool = await asyncpg.create_pool(DATABASE_URL)
-            log.info("connected to Postgres for anomaly logging")
-        except Exception as e:
-            log.warning(f"could not connect to Postgres ({e}); anomalies will not be persisted")
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
 
-    loop = asyncio.get_event_loop()
-    await websockets.serve(ws_handler, "0.0.0.0", WS_PORT)
-    log.info(f"WebSocket server listening on :{WS_PORT}")
+    ws_server = await websockets.serve(ws_handler(state), "0.0.0.0", WS_PORT,
+                                       process_request=ws_check(state))
+    log.info(f"WebSocket server on :{WS_PORT} (origins {sorted(state.allowed_origins)}, "
+             f"token {'required' if state.token else 'NOT required'})")
+    runner = web.AppRunner(make_app(state))
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", HTTP_PORT).start()
+    log.info(f"HTTP API on :{HTTP_PORT} (/api/anomalies, /healthz, /metrics)")
 
-    await redis_consumer_loop(scorer, thresholds, db_pool, loop)
+    await consumer_loop(state, scorer, DefaultThresholds(), stop)
+
+    log.info("shutting down")
+    ws_server.close()
+    await ws_server.wait_closed()
+    await runner.cleanup()
+    await state.writer.close()
+    log.info("stopped cleanly")
 
 
 if __name__ == "__main__":
