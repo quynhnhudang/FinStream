@@ -83,6 +83,31 @@ evaluation, not by tuning on the test set):
 - **Median/MAD instead of mean/std** in the windows. One off-market print
   otherwise inflates "volatility" for the next 300 orders.
 
+## Anomaly threshold
+
+Each symbol gets an `EMAThreshold`: flag when MSE > EMA mean + k * EMA std.
+Flagged points are kept out of the baseline, so a burst can't hide itself.
+They do get blended in, slowly and winsorized, once a streak of flags is both
+long (`EMA_ADAPT_AFTER` points) *and* sustained in time
+(`EMA_ADAPT_MIN_SECONDS`). That lets a genuine regime shift stop alarming
+eventually. The time condition matters: one fat-finger order sweeping the
+book prints hundreds of flagged fills within a millisecond. With a count-only
+rule that looked like a regime change and dropped F1 from 0.61 to 0.40 (see
+the ablation in `docs/evaluation.md`).
+
+| env var | default | meaning |
+|---|---|---|
+| `EMA_ALPHA` | 0.05 | baseline update rate on normal points |
+| `EMA_WARMUP` | 30 | points per symbol before anything can be flagged |
+| `EMA_K` | 3.0 | threshold = mean + k * std |
+| `EMA_ADAPT_AFTER` | 50 | consecutive flags before the slow blend starts |
+| `EMA_ADAPT_MIN_SECONDS` | 10 | ...and the streak must have lasted this long |
+| `EMA_ADAPT_ALPHA` | 0.01 | blend rate for flagged points after that |
+| `EMA_LOG_SPACE` | false | track log(MSE) instead of MSE |
+
+`EMA_LOG_SPACE=true` is available but off by default: on a dev seed it
+flagged only ~2% of trades with recall ~0.06.
+
 ## Running it
 
 Docker (once you've got a daemon running locally):
@@ -146,9 +171,10 @@ cd frontend && npm install && npx vitest run
 - Maker leftovers are never cancelled either, so the engine's book grows
   without bound. Each symbol's pool holds 65,536 resting orders; when it is
   exhausted the engine throws and terminates.
-- The EMA threshold never adapts on flagged points, so a permanent regime
-  change causes endless alarms. In evaluation, its operating point is worse
-  than a static p99 cutoff.
+- The EMA threshold's operating point is worse than a static cutoff at the
+  p99 of clean validation MSE (F1 ~0.64 vs ~0.79 in evaluation). A static
+  cutoff cannot adapt to a regime change, though, so the service keeps
+  the EMA.
 - Engine has no persistence: the order book starts flat on restart.
 - Docker Compose has not been run through a Docker daemon in this change.
   The local pipeline was verified with `scripts/e2e_local.sh`.

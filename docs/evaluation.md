@@ -13,9 +13,9 @@ Precision/recall/F1 are at each method's own operating point; PR-AUC (average pr
 
 | Method | Precision | Recall | F1 | PR-AUC | Flag rate |
 |---|---|---|---|---|---|
-| autoencoder+EMA | 0.500 ± 0.040 | 0.769 ± 0.031 | 0.606 ± 0.039 | 0.858 ± 0.025 | 0.218 ± 0.013 |
+| autoencoder+EMA | 0.557 ± 0.025 | 0.761 ± 0.031 | 0.643 ± 0.027 | 0.858 ± 0.025 | 0.193 ± 0.007 |
 | autoencoder p99 | 0.753 ± 0.029 | 0.841 ± 0.031 | 0.794 ± 0.022 | 0.858 ± 0.025 | 0.158 ± 0.010 |
-| random AE+EMA | 0.690 ± 0.017 | 0.630 ± 0.020 | 0.658 ± 0.008 | 0.828 ± 0.026 | 0.129 ± 0.009 |
+| random AE+EMA | 0.702 ± 0.012 | 0.630 ± 0.020 | 0.664 ± 0.007 | 0.828 ± 0.026 | 0.127 ± 0.008 |
 | rolling z-score | 0.411 ± 0.049 | 0.020 ± 0.003 | 0.037 ± 0.005 | 0.164 ± 0.005 | 0.007 ± 0.000 |
 | IsolationForest | 0.834 ± 0.003 | 0.747 ± 0.028 | 0.788 ± 0.017 | 0.835 ± 0.022 | 0.126 ± 0.006 |
 | scaled L2 distance | 0.865 ± 0.017 | 0.764 ± 0.026 | 0.810 ± 0.013 | 0.847 ± 0.021 | 0.125 ± 0.007 |
@@ -35,12 +35,22 @@ Trade recall = share of that type's labeled trades flagged. Event recall = share
 
 | Method | fat_finger trade / event | off_market trade / event | flash_crash trade / event |
 |---|---|---|---|
-| autoencoder+EMA | 0.859 / 0.950 | 0.224 / 0.275 | 0.180 / 0.619 |
+| autoencoder+EMA | 0.851 / 0.950 | 0.170 / 0.228 | 0.171 / 0.609 |
 | autoencoder p99 | 0.954 / 1.000 | 0.093 / 0.123 | 0.078 / 0.339 |
 | random AE+EMA | 0.712 / 0.862 | 0.075 / 0.105 | 0.080 / 0.396 |
 | rolling z-score | 0.020 / 0.832 | 0.021 / 0.028 | 0.015 / 0.107 |
 | IsolationForest | 0.854 / 0.992 | 0.062 / 0.062 | 0.021 / 0.150 |
 | scaled L2 distance | 0.871 / 1.000 | 0.070 / 0.068 | 0.038 / 0.147 |
+## EMA threshold ablation (trained autoencoder scores)
+
+Same test streams. The regime-shift adaptation must not let one order sweeping the book (hundreds of anomalous fills in the same millisecond) count as a regime change.
+
+| EMA variant | Precision | Recall | F1 | Flag rate |
+|---|---|---|---|---|
+| no adaptation (pre-Phase-2 behaviour) | 0.500 ± 0.040 | 0.769 ± 0.031 | 0.606 ± 0.039 | 0.218 ± 0.013 |
+| adapt after 50 flags, count only | 0.459 ± 0.023 | 0.349 ± 0.006 | 0.397 ± 0.009 | 0.108 ± 0.008 |
+| adapt after 50 flags lasting >= 10s (default) | 0.557 ± 0.025 | 0.761 ± 0.031 | 0.643 ± 0.027 | 0.193 ± 0.007 |
+
 
 Labeled counts (summed over seeds): fat_finger: 23152 trades / 138 events, off_market: 301 trades / 145 events, flash_crash: 3121 trades / 130 events
 

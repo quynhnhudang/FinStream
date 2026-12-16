@@ -90,7 +90,7 @@ async def redis_consumer_loop(scorer, thresholds, db_pool, loop):
         mse = scorer.score(trade)  # features -> trained scaler -> autoencoder MSE
 
         ema = thresholds[symbol]
-        is_anomaly, threshold = ema.update_and_check(mse)
+        is_anomaly, threshold = ema.update_and_check(mse, trade.get("timestamp"))
 
         await broadcast({
             "type": "trade",
@@ -116,7 +116,7 @@ async def main():
 
     class DefaultThresholds(dict):
         def __missing__(self, key):
-            self[key] = EMAThreshold(alpha=0.05, warmup=30)
+            self[key] = EMAThreshold.from_env()  # EMA_* env vars, see README
             return self[key]
 
     thresholds = DefaultThresholds()

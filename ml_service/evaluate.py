@@ -59,7 +59,7 @@ def ema_flags(trades, scores, **ema_kwargs):
         ema = th.get(t["symbol"])
         if ema is None:
             ema = th[t["symbol"]] = EMAThreshold(**ema_kwargs)
-        flags[i], _ = ema.update_and_check(float(s))
+        flags[i], _ = ema.update_and_check(float(s), t["timestamp"])
     return flags
 
 
@@ -203,6 +203,10 @@ def main(argv=None):
     if_cut = float(np.percentile(-iforest.score_samples(scaler.transform(X_clean[::4])), 99))
     l2_cut = float(np.percentile((scaler.transform(X_clean).astype(np.float64) ** 2).mean(axis=1), 99))
 
+    ablation = {"no adaptation (pre-Phase-2 behaviour)": dict(adapt_after=10**9),
+                "adapt after 50 flags, count only": dict(adapt_min_seconds=0),
+                "adapt after 50 flags lasting >= 10s (default)": dict()}
+    abl = defaultdict(list)
     per_seed = defaultdict(list)
     types_seed = defaultdict(list)
     pooled = defaultdict(lambda: ([], []))
@@ -219,6 +223,9 @@ def main(argv=None):
             types_seed[name].append(per_type(trades, flags))
             pooled[name][0].append(scores)
             pooled[name][1].append(flags)
+        ae_scores = scorer.mse_batch(X)
+        for name, kw in ablation.items():
+            abl[name].append(metrics(y, ema_flags(trades, ae_scores, **kw), ae_scores))
         print(f"seed {seed}: {len(y)} trades, {y.sum()} anomalous ({y.mean():.1%})")
 
     y_all = np.concatenate(ys)
@@ -297,6 +304,14 @@ def main(argv=None):
         cells = [f"{np.mean(ts[k]['trade_recall']):.3f} / {np.mean(ts[k]['event_recall']):.3f}"
                  if k in ts else "n/a" for k in market_sim.ANOMALY_TYPES]
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    lines += ["## EMA threshold ablation (trained autoencoder scores)", "",
+              "Same test streams. The regime-shift adaptation must not let one order sweeping the "
+              "book (hundreds of anomalous fills in the same millisecond) count as a regime change.", "",
+              "| EMA variant | Precision | Recall | F1 | Flag rate |", "|---|---|---|---|---|"]
+    for name, ms in abl.items():
+        lines.append(f"| {name} | " + " | ".join(fmt([m[k] for m in ms]) for k in
+                                                ("precision", "recall", "f1", "flag_rate")) + " |")
+    lines.append("")
     any_types = next(iter(type_summary.values()))
     lines += ["", "Labeled counts (summed over seeds): " + ", ".join(
         f"{k}: {sum(v['n_trades'])} trades / {sum(v['n_events'])} events" for k, v in any_types.items()), ""]
