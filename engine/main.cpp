@@ -1,56 +1,33 @@
-#include <iostream>
-#include <thread>
-#include <sstream>
+// Redis-facing engine process: SUBSCRIBE "orders" -> Engine -> PUBLISH
+// "trades" / "order_events". All matching logic lives in Engine.h.
 #include <chrono>
-#include <unordered_map>
-#include "SPSCQueue.h"
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <thread>
+#include "Engine.h"
 #include "MemoryPool.h"
-#include "OrderBook.h"
+#include "Protocol.h"
 #include "RedisClient.h"
+#include "SPSCQueue.h"
 
-// Fixed schema over the wire, so a hand-rolled parser beats pulling in a
-// full JSON lib.
-struct IncomingOrder {
-    uint64_t id;
-    std::string symbol;
-    Side side;
-    uint64_t priceTicks;
-    uint32_t quantity;
+namespace {
+
+uint64_t wallMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+struct RedisSink {
+    RedisClient& pub;
+    void ack(const InMsg& m, uint64_t ts) { pub.publish("order_events", protocol::ackJson(m, ts)); }
+    void trade(const char* sym, const Fill& f, uint64_t ts) { pub.publish("trades", protocol::tradeJson(sym, f, ts)); }
+    void cancelled(const InMsg& m, const OrderResult& r, uint64_t ts) { pub.publish("order_events", protocol::cancelJson(m, r, ts)); }
+    void modified(const InMsg& m, const OrderResult& r, uint64_t ts) { pub.publish("order_events", protocol::modifyJson(m, r, ts)); }
+    void rejected(const InMsg& m, Reject why, uint64_t ts) { pub.publish("order_events", protocol::rejectJson(m, why, ts)); }
 };
 
-static std::string jsonField(const std::string& json, const std::string& key) {
-    auto pos = json.find("\"" + key + "\"");
-    if (pos == std::string::npos) return "";
-    pos = json.find(':', pos) + 1;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '"')) pos++;
-    auto end = pos;
-    while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != '"') end++;
-    return json.substr(pos, end - pos);
-}
-
-static IncomingOrder parseOrder(const std::string& json) {
-    IncomingOrder o;
-    o.id = std::stoull(jsonField(json, "id"));
-    o.symbol = jsonField(json, "symbol");
-    o.side = jsonField(json, "side") == "buy" ? Side::Buy : Side::Sell;
-    double priceD = std::stod(jsonField(json, "price"));
-    o.priceTicks = static_cast<uint64_t>(priceD * 100.0 + 0.5); // 1 tick = $0.01
-    o.quantity = static_cast<uint32_t>(std::stoul(jsonField(json, "quantity")));
-    return o;
-}
-
-static std::string fillToJson(const Fill& f, uint64_t ts) {
-    std::ostringstream ss;
-    ss << "{"
-       << "\"symbol\":\"" << f.symbol << "\","
-       << "\"price\":" << (f.priceTicks / 100.0) << ","
-       << "\"quantity\":" << f.quantity << ","
-       << "\"resting_order_id\":" << f.restingOrderId << ","
-       << "\"incoming_order_id\":" << f.incomingOrderId << ","
-       << "\"timestamp\":" << ts
-       << "}";
-    return ss.str();
-}
+}  // namespace
 
 int main() {
     std::string redisHost = std::getenv("REDIS_HOST") ? std::getenv("REDIS_HOST") : "127.0.0.1";
@@ -72,11 +49,9 @@ int main() {
         }
     });
 
-    // matching thread: one book + pool per symbol
-    std::unordered_map<std::string, std::unique_ptr<OrderBook::OrderPool>> pools;
-    std::unordered_map<std::string, std::unique_ptr<OrderBook>> books;
-
-    uint64_t processed = 0;
+    Engine engine;
+    RedisSink sink{pubClient};
+    uint64_t malformed = 0;
     auto lastReport = std::chrono::steady_clock::now();
 
     while (true) {
@@ -85,32 +60,15 @@ int main() {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
             continue;
         }
-        IncomingOrder o;
-        try {
-            o = parseOrder(*item);
-        } catch (...) {
-            continue;
-        }
-
-        if (books.find(o.symbol) == books.end()) {
-            pools[o.symbol] = std::make_unique<OrderBook::OrderPool>();
-            books[o.symbol] = std::make_unique<OrderBook>(*pools[o.symbol]);
-        }
-
-        uint32_t ts = static_cast<uint32_t>(
-            std::chrono::steady_clock::now().time_since_epoch().count() & 0xFFFFFFFF);
-
-        auto fills = books[o.symbol]->submit(o.id, o.side, o.priceTicks, o.quantity, o.symbol, ts);
-        for (auto& f : fills) {
-            uint64_t wallTs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            pubClient.publish("trades", fillToJson(f, wallTs));
-            processed++;
-        }
+        auto msg = protocol::parse(*item);
+        if (!msg) { ++malformed; continue; }
+        engine.process(*msg, wallMs(), sink);
 
         auto now = std::chrono::steady_clock::now();
         if (now - lastReport > std::chrono::seconds(5)) {
-            std::cerr << "[engine] fills published so far: " << processed << "\n";
+            const auto& s = engine.stats();
+            std::cerr << "[engine] messages=" << s.messages << " fills=" << s.fills
+                      << " rejects=" << s.rejects << " malformed=" << malformed << "\n";
             lastReport = now;
         }
     }

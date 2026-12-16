@@ -50,11 +50,11 @@ export REDIS_HOST=127.0.0.1 REDIS_PORT
   DATABASE_URL="postgresql://finstream@127.0.0.1:$PG_PORT/finstream" \
   exec "$PY" -u service.py) >"$WORK/ml_service.log" 2>&1 & PIDS+=($!)
 sleep 4   # model load + subscribe before orders start flowing
-(cd "$ROOT/data_gen" && TICK_INTERVAL_S=0.05 ANOMALY_PROB=0.005 SEED=1 \
+(cd "$ROOT/data_gen" && TICK_INTERVAL_S=0.05 ANOMALY_PROB=0.005 SEED=1 LABELS_FILE="$WORK/labels.jsonl" \
   exec "$PY" -u generator.py) >"$WORK/generator.log" 2>&1 & PIDS+=($!)
 
 PROBE_SECS=$((DURATION - 5))
-"$PY" "$ROOT/scripts/ws_probe.py" "ws://127.0.0.1:$WS_PORT" "$PROBE_SECS" >"$WORK/probe.json" &
+"$PY" "$ROOT/scripts/ws_probe.py" "ws://127.0.0.1:$WS_PORT" "$PROBE_SECS" "$WORK/trades.jsonl" >"$WORK/probe.json" &
 PROBE=$!
 sleep "$DURATION"
 wait "$PROBE" || true
@@ -64,6 +64,7 @@ echo "[e2e] websocket probe: $(cat "$WORK/probe.json")"
 echo "[e2e] anomalies in postgres: $ANOMS"
 echo "[e2e] engine: $(grep -c . "$WORK/engine.log") log lines, last: $(tail -1 "$WORK/engine.log")"
 grep -m1 -E "loaded trained model|NO USABLE" "$WORK/ml_service.log" | sed 's/^/[e2e] ml_service: /'
+echo "[e2e] live vs ground truth: $("$PY" "$ROOT/scripts/live_eval.py" "$WORK/labels.jsonl" "$WORK/trades.jsonl")"
 
 TRADES=$("$PY" -c "import json,sys; print(json.load(open('$WORK/probe.json'))['trades'])")
 if [ "$TRADES" -gt 0 ] && [ "$ANOMS" -gt 0 ]; then

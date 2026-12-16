@@ -3,8 +3,9 @@ Evaluate anomaly detectors on labeled simulated trade streams.
 
   python ml_service/evaluate.py [--seeds 101 102 103 --symbols 12 --ticks 3000]
 
-Builds labeled test sets with injected fat-finger, off-market and flash-crash
-anomalies (data_gen/market_sim.py, seeds disjoint from training), then
+Builds labeled test sets with injected fat-finger, off-market, flash-crash,
+spoofing and wash-trading anomalies (data_gen/market_sim.py, seeds disjoint
+from training), then
 reports per-trade precision / recall / F1 at each method's operating point,
 threshold-free PR-AUC (average precision), per-type recall, and per-event
 recall. Writes docs/evaluation.md, docs/evaluation.json, docs/pr_curves.png.
@@ -40,7 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from artifacts import DEFAULT_DIR, Scorer, load_artifacts  # noqa: E402
 from autoencoder import EMAThreshold, TradeAutoencoder  # noqa: E402
-from dataset import clean_dataset, labeled_dataset, market_sim  # noqa: E402
+from dataset import TICK_RANGE_S, clean_dataset, labeled_dataset, market_sim  # noqa: E402
 from features import N_FEATURES  # noqa: E402
 from scaler import RobustScaler  # noqa: E402
 
@@ -51,14 +52,14 @@ DOCS = os.path.join(REPO, "docs")
 COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"]
 
 
-def ema_flags(trades, scores, **ema_kwargs):
+def ema_flags(trades, scores, fallback=None, **ema_kwargs):
     """Run per-symbol EMAThreshold over scores in stream order."""
     th = {}
     flags = np.zeros(len(scores), dtype=bool)
     for i, (t, s) in enumerate(zip(trades, scores)):
         ema = th.get(t["symbol"])
         if ema is None:
-            ema = th[t["symbol"]] = EMAThreshold(**ema_kwargs)
+            ema = th[t["symbol"]] = EMAThreshold(fallback_threshold=fallback, **ema_kwargs)
         flags[i], _ = ema.update_and_check(float(s), t["timestamp"])
     return flags
 
@@ -119,7 +120,7 @@ def run_methods(trades, X, scorer, random_scorer, iforest, if_cut, p99_cut, l2_c
     if_scores = -iforest.score_samples(Z)
     l2 = (Z.astype(np.float64) ** 2).mean(axis=1)
     return {
-        "autoencoder+EMA": (ae, ema_flags(trades, ae)),
+        "autoencoder+EMA": (ae, ema_flags(trades, ae, fallback=p99_cut)),
         "autoencoder p99": (ae, ae > p99_cut),
         "random AE+EMA": (rnd, ema_flags(trades, rnd)),
         "rolling z-score": (z_scores, z_flags),
@@ -182,7 +183,7 @@ def main(argv=None):
     ap.add_argument("--seeds", type=int, nargs="+", default=[101, 102, 103])
     ap.add_argument("--symbols", type=int, default=12)
     ap.add_argument("--ticks", type=int, default=3000)
-    ap.add_argument("--anomaly-prob", type=float, default=0.004,
+    ap.add_argument("--anomaly-prob", type=float, default=0.01,
                     help="per symbol per tick probability of starting an anomaly")
     ap.add_argument("--artifacts", default=DEFAULT_DIR)
     ap.add_argument("--docs", default=DOCS)
@@ -197,8 +198,8 @@ def main(argv=None):
 
     # IsolationForest gets the same clean training stream the AE was trained on.
     cfg = meta["train_config"]
-    _, X_clean = clean_dataset(cfg["symbols"], cfg["ticks"], cfg["seed"])
-    X_clean = X_clean[: -int(len(X_clean) * cfg["val_frac"])]
+    tr_clean, X_clean = clean_dataset(cfg["symbols"], cfg["ticks"], cfg["seed"])
+    X_clean = X_clean[np.array([t["symbol"] not in set(meta["val_symbols"]) for t in tr_clean])]
     iforest = IsolationForest(n_estimators=200, random_state=0).fit(scaler.transform(X_clean))
     if_cut = float(np.percentile(-iforest.score_samples(scaler.transform(X_clean[::4])), 99))
     l2_cut = float(np.percentile((scaler.transform(X_clean).astype(np.float64) ** 2).mean(axis=1), 99))
@@ -225,7 +226,7 @@ def main(argv=None):
             pooled[name][1].append(flags)
         ae_scores = scorer.mse_batch(X)
         for name, kw in ablation.items():
-            abl[name].append(metrics(y, ema_flags(trades, ae_scores, **kw), ae_scores))
+            abl[name].append(metrics(y, ema_flags(trades, ae_scores, fallback=p99_cut, **kw), ae_scores))
         print(f"seed {seed}: {len(y)} trades, {y.sum()} anomalous ({y.mean():.1%})")
 
     y_all = np.concatenate(ys)
@@ -264,7 +265,8 @@ def main(argv=None):
         "",
         f"- Command: `{cmd}` (defaults: train seed {cfg['seed']}, {cfg['symbols']} symbols x "
         f"{cfg['ticks']} ticks; test seeds {args.seeds}, {args.symbols} symbols x {args.ticks} ticks, "
-        f"anomaly prob {args.anomaly_prob}/symbol/tick)",
+        f"anomaly prob {args.anomaly_prob}/symbol/tick, per-symbol tick interval log-uniform in "
+        f"{TICK_RANGE_S[0]}-{TICK_RANGE_S[1]}s)",
         f"- Environment: {env}",
         f"- Model trained at {meta['trained_at']}: {meta['n_train']} train / {meta['n_val']} val trades, "
         f"best val MSE {meta['best_val_mse']:.4f} (epoch {meta['best_epoch']})",

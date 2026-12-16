@@ -1,7 +1,10 @@
 """
-Subscribes to Redis "trades", scores each one with the autoencoder, flags
-anomalies via the EMA threshold, and pushes everything out over WebSocket
-for the dashboard. Anomalies also get written to Postgres.
+Subscribes to Redis "trades" and "order_events", scores each trade with the
+autoencoder, flags anomalies via the EMA threshold, and pushes trades out
+over WebSocket for the dashboard. Anomalies also get written to Postgres.
+Order events (ack/cancel/modify) are not scored; they feed the per-trader
+order-level features. Both channels are read on one connection, so they
+arrive in the order the engine published them.
 """
 import asyncio
 import json
@@ -61,30 +64,38 @@ async def log_anomaly_to_db(pool, trade, mse, threshold):
         return
     async with pool.acquire() as conn:
         await conn.execute(
-            """INSERT INTO anomalies (symbol, price, quantity, mse, threshold, detected_at)
-               VALUES ($1, $2, $3, $4, $5, to_timestamp($6 / 1000.0))""",
+            """INSERT INTO anomalies (symbol, price, quantity, mse, threshold, detected_at,
+                                      resting_order_id, incoming_order_id,
+                                      resting_trader, incoming_trader)
+               VALUES ($1, $2, $3, $4, $5, to_timestamp($6 / 1000.0), $7, $8, $9, $10)""",
             trade["symbol"], float(trade["price"]), int(trade["quantity"]),
             mse, threshold, trade["timestamp"],
+            trade.get("resting_order_id"), trade.get("incoming_order_id"),
+            trade.get("resting_trader"), trade.get("incoming_trader"),
         )
 
 
 async def redis_consumer_loop(scorer, thresholds, db_pool, loop):
     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
     pubsub = r.pubsub()
-    pubsub.subscribe("trades")
-    log.info(f"subscribed to redis 'trades' channel at {REDIS_HOST}:{REDIS_PORT}")
+    pubsub.subscribe("trades", "order_events")
+    log.info(f"subscribed to redis 'trades' + 'order_events' at {REDIS_HOST}:{REDIS_PORT}")
 
     def blocking_get():
         for message in pubsub.listen():
             if message["type"] == "message":
-                return message["data"]
+                return message["channel"], message["data"]
 
     while True:
-        raw = await loop.run_in_executor(None, blocking_get)
+        channel, raw = await loop.run_in_executor(None, blocking_get)
         try:
-            trade = json.loads(raw)
+            msg = json.loads(raw)
         except json.JSONDecodeError:
             continue
+        if channel == "order_events":
+            scorer.extractor.observe(msg)
+            continue
+        trade = msg
 
         symbol = trade["symbol"]
         mse = scorer.score(trade)  # features -> trained scaler -> autoencoder MSE
@@ -102,6 +113,11 @@ async def redis_consumer_loop(scorer, thresholds, db_pool, loop):
             "threshold": None if threshold == float("inf") else threshold,
             "is_anomaly": is_anomaly,
             "model_trained": scorer.trained,
+            "side": trade.get("side"),
+            "resting_order_id": trade.get("resting_order_id"),
+            "incoming_order_id": trade.get("incoming_order_id"),
+            "resting_trader": trade.get("resting_trader"),
+            "incoming_trader": trade.get("incoming_trader"),
         })
 
         if is_anomaly:
@@ -116,7 +132,8 @@ async def main():
 
     class DefaultThresholds(dict):
         def __missing__(self, key):
-            self[key] = EMAThreshold.from_env()  # EMA_* env vars, see README
+            # EMA_* env vars, see README; calibrated static cutoff covers warm-up
+            self[key] = EMAThreshold.from_env(fallback_threshold=scorer.static_cutoff)
             return self[key]
 
     thresholds = DefaultThresholds()

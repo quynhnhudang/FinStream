@@ -3,9 +3,10 @@ Train the trade autoencoder on clean simulated order flow.
 
   python ml_service/train.py [--symbols 32 --ticks 4000 --seed 7]
 
-Pipeline: market_sim (no anomalies) -> FeatureExtractor -> time-ordered
-train/val split -> RobustScaler fitted on train only -> Adam with early
-stopping on val MSE -> ml_service/artifacts/{model.pt,scaler.json,metadata.json}
+Pipeline: market_sim (no anomalies) -> FeatureExtractor -> train/val split
+by symbol (whole streams held out, warm-up included) -> RobustScaler fitted
+on train only -> Adam with early stopping on val MSE ->
+ml_service/artifacts/{model.pt,scaler.json,metadata.json}
 """
 import argparse
 import datetime as dt
@@ -73,7 +74,7 @@ def main(argv=None):
     ap.add_argument("--symbols", type=int, default=32)
     ap.add_argument("--ticks", type=int, default=4000)
     ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--val-frac", type=float, default=0.15)
+    ap.add_argument("--val-frac", type=float, default=0.15, help="fraction of symbols held out")
     ap.add_argument("--epochs", type=int, default=200)
     ap.add_argument("--patience", type=int, default=10)
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -88,10 +89,13 @@ def main(argv=None):
     print(f"generated {len(X)} clean trades from {args.symbols} symbols x {args.ticks} ticks "
           f"in {time.time() - t0:.1f}s")
 
-    # Time-ordered split: validate on the *later* part of the stream so the
-    # val set isn't just interleaved neighbours of training rows.
-    n_val = int(len(X) * args.val_frac)
-    X_tr_raw, X_val_raw = X[:-n_val], X[-n_val:]
+    # Hold out whole symbols: their full streams, warm-up included, are what
+    # a fresh symbol looks like live. (A time-ordered tail split validated
+    # only on steady state and made the p99 cutoff ~3x too tight.)
+    syms = sorted({t["symbol"] for t in trades})
+    val_syms = set(syms[-max(1, int(len(syms) * args.val_frac)):])
+    is_val = np.array([t["symbol"] in val_syms for t in trades])
+    X_tr_raw, X_val_raw = X[~is_val], X[is_val]
     scaler = RobustScaler().fit(X_tr_raw)
     X_tr, X_val = scaler.transform(X_tr_raw), scaler.transform(X_val_raw)
 
@@ -107,7 +111,7 @@ def main(argv=None):
     save_artifacts(model, scaler, {
         "trained_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "train_config": vars(args) | {"out": None},
-        "n_train": len(X_tr), "n_val": len(X_val),
+        "n_train": len(X_tr), "n_val": len(X_val), "val_symbols": sorted(val_syms),
         "epochs_run": len(history), "best_epoch": best["epoch"],
         "best_val_mse": best["val"],
         "val_mse_percentiles": pct,

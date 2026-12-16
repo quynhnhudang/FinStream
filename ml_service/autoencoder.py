@@ -1,7 +1,8 @@
 """
 Autoencoder for trade anomaly detection.
 
-Encoder: 16 -> 8 -> 4 -> 2 (bottleneck), LeakyReLU. Decoder mirrors it.
+Encoder: N -> 16 -> 8 -> 4 -> 2 (bottleneck), LeakyReLU, N = number of
+features (features.N_FEATURES). Decoder mirrors it.
 Trained only on "normal" trades, so it reconstructs typical behavior well
 and does worse on spoofing/wash-trading/fat-finger patterns it hasn't seen.
 """
@@ -10,7 +11,7 @@ import math
 import torch
 import torch.nn as nn
 
-INPUT_FEATURES = 16
+INPUT_FEATURES = 24  # == features.N_FEATURES
 
 
 class TradeAutoencoder(nn.Module):
@@ -57,6 +58,10 @@ class EMAThreshold:
     winsorized at mean + 2k*std so a single extreme score can't yank the
     baseline.
 
+    fallback_threshold (score units), if given, is used during warm-up:
+    otherwise nothing can be flagged in a symbol's first `warmup` points.
+    The service passes the trained model's calibrated p99 validation MSE.
+
     log_space=True tracks log(score) instead of score. Reconstruction MSE is
     heavy-tailed, and mean + k*std on the raw scale is dominated by the tail.
     The returned threshold is always in score units.
@@ -64,7 +69,8 @@ class EMAThreshold:
 
     def __init__(self, alpha: float = 0.05, warmup: int = 30, k: float = 3.0,
                  adapt_after: int = 50, adapt_alpha: float = 0.01,
-                 adapt_min_seconds: float = 10.0, log_space: bool = False):
+                 adapt_min_seconds: float = 10.0, log_space: bool = False,
+                 fallback_threshold=None):
         self.alpha = alpha
         self.warmup = warmup
         self.k = k
@@ -72,14 +78,16 @@ class EMAThreshold:
         self.adapt_alpha = adapt_alpha
         self.adapt_min_ms = adapt_min_seconds * 1000.0
         self.log_space = log_space
+        self.fallback = fallback_threshold
         self.mean = 0.0
         self.var = 0.0
         self.n = 0
+        self.seeded = False   # baseline mean initialised from a first normal point
         self.flag_streak = 0
         self.streak_start_ms = None
 
     @classmethod
-    def from_env(cls, env=None):
+    def from_env(cls, env=None, fallback_threshold=None):
         """Build from EMA_* environment variables (see README)."""
         import os
         env = os.environ if env is None else env
@@ -91,6 +99,7 @@ class EMAThreshold:
             adapt_alpha=float(env.get("EMA_ADAPT_ALPHA", 0.01)),
             adapt_min_seconds=float(env.get("EMA_ADAPT_MIN_SECONDS", 10.0)),
             log_space=str(env.get("EMA_LOG_SPACE", "false")).lower() in ("1", "true", "yes"),
+            fallback_threshold=fallback_threshold,
         )
 
     def _update(self, x: float, alpha: float):
@@ -105,8 +114,18 @@ class EMAThreshold:
     def update_and_check(self, loss: float, timestamp_ms=None):
         x = math.log(max(loss, 1e-12)) if self.log_space else loss
         self.n += 1
-        if self.n == 1:
-            self.mean = x
+        if self.n <= self.warmup and self.fallback is not None:
+            # cold start: static calibrated cutoff; flagged points stay out
+            # of the baseline just like after warm-up
+            is_anomaly = loss > self.fallback
+            if not is_anomaly:
+                if not self.seeded:
+                    self.mean, self.seeded = x, True
+                else:
+                    self._update(x, self.alpha)
+            return is_anomaly, self.fallback
+        if not self.seeded:
+            self.mean, self.seeded = x, True
             return False, float("inf")
 
         std = self.var ** 0.5

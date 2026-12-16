@@ -16,9 +16,17 @@
     "qty_ratio_long_med",
     "z_log_qty",
     "vol_ratio",
-    "sweep_px"
+    "sweep_px",
+    "self_trade",
+    "resting_age",
+    "inc_cancel_ratio",
+    "inc_order_to_trade",
+    "rest_cancel_ratio",
+    "rest_order_to_trade",
+    "inc_opposite_open",
+    "rest_opposite_open"
   ],
-  "trained_at": "2026-12-16T00:27:25+00:00",
+  "trained_at": "2026-12-16T01:32:20+00:00",
   "train_config": {
     "symbols": 32,
     "ticks": 4000,
@@ -30,15 +38,21 @@
     "batch_size": 256,
     "out": null
   },
-  "n_train": 174431,
-  "n_val": 30781,
-  "epochs_run": 115,
-  "best_epoch": 104,
-  "best_val_mse": 0.17796947062015533,
+  "n_train": 153039,
+  "n_val": 21748,
+  "val_symbols": [
+    "SYM28",
+    "SYM29",
+    "SYM30",
+    "SYM31"
+  ],
+  "epochs_run": 135,
+  "best_epoch": 124,
+  "best_val_mse": 0.29206204414367676,
   "val_mse_percentiles": {
-    "p50": 0.08761367946863174,
-    "p90": 0.43815574049949646,
-    "p99": 1.1945653438568116,
-    "p99.9": 2.2727987813950126
+    "p50": 0.21972359716892242,
+    "p90": 0.5054136037826538,
+    "p99": 1.461139616966245,
+    "p99.9": 3.9082541639805255
   }
 }

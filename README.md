@@ -11,25 +11,61 @@ for the plumbing (Redis + Postgres).
  (market_sim.py)             priority matching         + trained autoencoder       + anomaly feed
     │                             │                    + EMA threshold                  ▲
     └──────────► Redis "orders" ──┘                          │                          │
-                       Redis "trades" ◄──────────────────────┘                          │
-                                                             └── WebSocket :8765 ────────┘
+          new/cancel/modify      Redis "trades" ◄────────────┤                          │
+          + trader id            Redis "order_events" ◄──────┘                          │
+                                 (ack/cancel/modify/reject)  └── WebSocket :8765 ────────┘
                                                              └── Postgres (anomaly log)
 ```
 
+### Wire format
+
+Orders (`orders` channel). `type` defaults to `new` and `trader` to 0;
+for `modify`, `quantity` is the new *open* quantity:
+```json
+{"type":"new",   "id":1, "symbol":"AAPL", "side":"buy", "price":"150.25", "quantity":10, "trader":7}
+{"type":"cancel","id":1, "symbol":"AAPL", "trader":7}
+{"type":"modify","id":1, "symbol":"AAPL", "price":"150.20", "quantity":5, "trader":7}
+```
+Engine output. Trades go on `trades`, everything else on `order_events`.
+Per message the order is: new → `ack`, trades…; modify → `modify`,
+trades…; cancel → `cancel`; anything invalid → `reject`
+(`unknown_order`, `duplicate_id`, `invalid_order`, `pool_exhausted`):
+```json
+{"type":"trade","symbol":"AAPL","price":150.25,"quantity":4,"resting_order_id":1,"incoming_order_id":2,
+ "resting_trader":7,"incoming_trader":9,"side":"buy","timestamp":1700000000000}
+{"type":"ack","id":2,"symbol":"AAPL","trader":9,"side":"buy","price":150.25,"quantity":4,"timestamp":...}
+{"type":"cancel","id":1,"symbol":"AAPL","trader":7,"side":"sell","remaining":6,"timestamp":...}
+{"type":"modify","id":1,"symbol":"AAPL","trader":7,"side":"sell","price":150.30,"quantity":6,"priority_kept":false,"timestamp":...}
+{"type":"reject","id":5,"symbol":"AAPL","reason":"unknown_order","timestamp":...}
+```
+Modify keeps time priority only when the price is unchanged and the
+quantity doesn't increase. Otherwise the order is re-entered at the back of
+its new level, and may match immediately.
+
 ## Layout
 
-- `engine/` — C++ matching engine. SPSC queue, memory pool, price-time
-  priority order book, a small hand-rolled Redis client (raw RESP over TCP).
-- `data_gen/` — `market_sim.py` is the single source of simulated order flow:
-  Merton jump-diffusion fair value → maker/taker orders, labeled anomaly
-  injection (fat-finger, off-market, flash-crash), and a pure-Python reference
-  matcher with the engine's semantics. `generator.py` publishes that flow to
-  Redis; the training scripts use the same module offline.
+- `engine/` — C++ matching engine.
+  - `OrderBook.h` — price-time priority book with cancel/modify (an id → order
+    index), trader ids, and reject-instead-of-crash on pool exhaustion.
+  - `Engine.h` — transport-independent core: one book per symbol, message →
+    events. `Protocol.h` — wire parsing/serialization.
+  - `main.cpp` — Redis process. `replay.cpp` — the same engine over
+    stdin/stdout (JSON lines), used for differential testing.
+  - `SPSCQueue.h`, `MemoryPool.h`, `RedisClient.h` (raw RESP over TCP).
+- `data_gen/` — `market_sim.py` is the single source of simulated order flow.
+  Jump-diffusion fair value; 20 market makers who rest, cancel and reprice;
+  40 takers; labeled anomaly injection (fat-finger, off-market, flash-crash,
+  spoofing, wash trading). It also contains `MatchingEngine`, a Python mirror
+  of the C++ engine. `generator.py` publishes the flow to Redis and can write
+  ground-truth labels to a side file (`LABELS_FILE`).
 - `ml_service/`
-  - `features.py` — 16 scale-free features per trade (log returns, robust
-    z-scores, sweep depth), windowed per aggressor order (see below).
-  - `scaler.py` — robust (median/IQR) scaler, JSON-serializable.
-  - `autoencoder.py` — 16-8-4-2-4-8-16 autoencoder + EMA dynamic threshold.
+  - `features.py` — 24 features per trade. 16 are scale-free price/size
+    features (log returns, robust z-scores, sweep depth), windowed per
+    aggressor order. 8 are order-level features from `order_events`
+    (self-trade flag, resting-order age, per-trader cancel-to-trade and
+    order-to-trade ratios, open quantity on the opposite side).
+  - `scaler.py` — robust (median/IQR) scaler, clipped at ±20, JSON-serializable.
+  - `autoencoder.py` — 24-16-8-4-2 encoder (mirrored decoder) + EMA threshold.
   - `artifacts.py` — save/load the model bundle; `Scorer` is the one scoring
     path (features → scaler → MSE) shared by the service and the evaluation.
   - `train.py`, `evaluate.py`, `dataset.py` — offline training/evaluation.
@@ -40,7 +76,8 @@ for the plumbing (Redis + Postgres).
 - `frontend/` — React dashboard, canvas-rendered candles + volume + an
   MSE/threshold strip, WebSocket client with throttled updates.
 - `db/init.sql` — Postgres schema for the anomaly log.
-- `scripts/e2e_local.sh` — local end-to-end smoke test (no Docker).
+- `scripts/e2e_local.sh` — local end-to-end smoke test (no Docker); scores
+  the live run against the generator's labels with `scripts/live_eval.py`.
 - `docs/evaluation.md` — detector evaluation (generated).
 
 ## Model: training and evaluation
@@ -50,28 +87,39 @@ python3.12 -m venv .venv
 .venv/bin/pip install --extra-index-url https://download.pytorch.org/whl/cpu \
   -r ml_service/requirements.txt -r ml_service/requirements-dev.txt
 
-.venv/bin/python ml_service/train.py      # ~45s on an M-series laptop
-.venv/bin/python ml_service/evaluate.py   # ~60s; writes docs/evaluation.md + docs/pr_curves.png
+.venv/bin/python ml_service/train.py      # ~100s on an M-series laptop
+.venv/bin/python ml_service/evaluate.py   # ~90s; writes docs/evaluation.md + docs/pr_curves.png
 ```
 
-`train.py` simulates 32 symbols x 4000 ticks of clean flow (~205k trades),
-splits it time-ordered 85/15, fits the scaler on the training part only,
-trains with Adam + early stopping on validation MSE (fixed seeds), and
-writes `ml_service/artifacts/`. The service loads that bundle at startup; if
+`train.py` simulates 32 symbols x 4000 ticks of clean flow. Each symbol has
+its own tick interval, log-uniform in 0.05–0.5s, because the order-level
+features decay in wall-clock time and activity rate matters. It holds out
+whole symbols (15%) for validation, fits the scaler on the training symbols
+only, trains with Adam + early stopping on validation MSE (fixed seeds), and
+writes `ml_service/artifacts/`. The p99 of validation MSE is stored as the
+calibrated static cutoff. The service loads that bundle at startup; if
 it is missing or doesn't match the current feature list, it logs a loud
 warning and runs with random weights (every broadcast message carries
 `model_trained: true|false`).
 
-`evaluate.py` injects anomalies into fresh simulated streams (3 seeds) and
-compares the autoencoder (with the EMA threshold and with a static p99
+`evaluate.py` injects anomalies into fresh simulated streams (3 seeds). It
+compares the autoencoder (with the EMA threshold and with the static p99
 cutoff) against a random-weights autoencoder, a rolling z-score, an
-IsolationForest and a "scaled L2 distance" baseline. Results:
-[docs/evaluation.md](docs/evaluation.md). Headline (see that file for the
-current numbers): the trained model's PR-AUC is clearly above the
-rolling z-score and above the untrained model, but only marginally above
-IsolationForest and the scaled-L2 baseline. Most of the detection power
-comes from the feature design and robust scaling, not from the autoencoder
-itself.
+IsolationForest and a "scaled L2 distance" baseline (distance from the
+training median, no model). Results are in
+[docs/evaluation.md](docs/evaluation.md); that file has the current
+numbers. Headline as of the last run:
+- The trained autoencoder has the best PR-AUC of all methods. It is the only
+  one that reliably catches **spoofing** (event recall ~1.0, vs ~0.06 for
+  scaled L2 and ~0.2 for IsolationForest). Spoofing is a *combination*
+  signal: a normal-looking trade by someone holding a large order on the
+  other side. A distance-from-median score cannot see combinations.
+- For the other types, the scaled-L2 baseline is about as good, and at its
+  own p99 cutoff it has the better overall F1. Much of the detection power
+  comes from the feature design and robust scaling.
+- **Off-market** orders are mostly missed (event recall ~0.1–0.2): their
+  fills usually print at the *resting* order's normal price, so there is
+  little to see at the trade level.
 
 Feature design choices that mattered (each found by diagnosing a failure in
 evaluation, not by tuning on the test set):
@@ -82,6 +130,13 @@ evaluation, not by tuning on the test set):
   history and made the normal trades afterwards look anomalous.
 - **Median/MAD instead of mean/std** in the windows. One off-market print
   otherwise inflates "volatility" for the next 300 orders.
+- **Count-based cancel ratio, clipped scaled features.** A quantity-based
+  ratio let one cancelled fat-finger remainder make an ordinary trader look
+  like a spoofer for minutes. Unclipped, a rare feature with a tiny scale
+  could dominate the MSE.
+- **Hold out whole symbols for validation, and vary activity rate.** A
+  time-ordered tail split validated only on steady state, so the p99 cutoff
+  was ~3x too tight on fresh streams.
 
 ## Anomaly threshold
 
@@ -91,14 +146,20 @@ They do get blended in, slowly and winsorized, once a streak of flags is both
 long (`EMA_ADAPT_AFTER` points) *and* sustained in time
 (`EMA_ADAPT_MIN_SECONDS`). That lets a genuine regime shift stop alarming
 eventually. The time condition matters: one fat-finger order sweeping the
-book prints hundreds of flagged fills within a millisecond. With a count-only
-rule that looked like a regime change and dropped F1 from 0.61 to 0.40 (see
-the ablation in `docs/evaluation.md`).
+book prints hundreds of flagged fills within a millisecond. On the Phase 2
+simulator, which had no cancels and therefore deep stale books and huge
+sweeps, a count-only rule mistook those sweeps for regime changes and
+dropped F1 from 0.61 to 0.40. With cancels the books stay shallow, sweeps no
+longer reach 50 fills, and the current ablation in `docs/evaluation.md`
+shows the three variants as identical.
+
+During a symbol's warm-up (`EMA_WARMUP` points) the service uses the
+trained model's calibrated static cutoff instead of not flagging at all.
 
 | env var | default | meaning |
 |---|---|---|
 | `EMA_ALPHA` | 0.05 | baseline update rate on normal points |
-| `EMA_WARMUP` | 30 | points per symbol before anything can be flagged |
+| `EMA_WARMUP` | 30 | points per symbol before the EMA cutoff is used (static cutoff before that) |
 | `EMA_K` | 3.0 | threshold = mean + k * std |
 | `EMA_ADAPT_AFTER` | 50 | consecutive flags before the slow blend starts |
 | `EMA_ADAPT_MIN_SECONDS` | 10 | ...and the streak must have lasted this long |
@@ -143,13 +204,21 @@ scripts/e2e_local.sh    # starts its own redis :6390 + postgres :5440, ~45s
 
 Generator env: `SYMBOLS`, `TICK_INTERVAL_S` (0.2), `INJECT_ANOMALIES`
 (true), `ANOMALY_PROB` (0.005 per symbol per tick; it was 0.03, at which
-~70% of trades involve an injected order and the feed is all alarms),
-`SEED`.
+most trades involve an injected order and the feed is all alarms), `SEED`,
+`LABELS_FILE` (write ground truth for injected orders as JSON lines).
+
+`scripts/e2e_local.sh` prints the live run scored against those labels, e.g.
+`{"trades": 3408, "labeled_trades": 17, "flagged": 293, "precision": 0.027,
+"recall": 0.471, "event_recall": {"fat_finger": "1/1", "off_market": "1/2",
+"spoofing": "1/1", "wash_trading": "1/1"}}` (one 50s run, so only a handful
+of events). At the demo anomaly rate, precision is low: the EMA threshold
+flags ~8% of trades while only ~0.5% are anomalous.
 
 ## Tests
 
 ```bash
 cd engine && c++ -std=c++17 -O2 -pthread test_orderbook.cpp -o /tmp/test_orderbook && /tmp/test_orderbook
+cd engine && ../.venv/bin/python -m pytest -q test_differential.py   # C++ engine == Python mirror
 cd ml_service && ../.venv/bin/python -m pytest -q
 cd frontend && npm install && npx vitest run
 ```
@@ -162,19 +231,18 @@ cd frontend && npm install && npx vitest run
   trades are indistinguishable at the trade level (e.g. the first fill of an
   off-market order prints at the resting order's normal price). The
   evaluation also reports per-event recall for this reason.
-- Features only see executed trades: no cancels, no trader identity.
-  Spoofing and wash trading can't be detected yet.
-- The engine does not support cancels yet, so the live generator drops the
-  cancel messages the simulator emits for injected orders. Live, an injected
-  order's remainder stays on the book until it is consumed, unlike in the
-  training/evaluation simulation.
-- Maker leftovers are never cancelled either, so the engine's book grows
-  without bound. Each symbol's pool holds 65,536 resting orders; when it is
-  exhausted the engine throws and terminates.
-- The EMA threshold's operating point is worse than a static cutoff at the
-  p99 of clean validation MSE (F1 ~0.64 vs ~0.79 in evaluation). A static
-  cutoff cannot adapt to a regime change, though, so the service keeps
-  the EMA.
+- Only trades are scored. Order events feed the per-trader features, but a
+  spoof order that is placed and cancelled without its owner ever trading is
+  not flagged on its own.
+- Wash trading is modeled as the *same* trader id on both sides. Collusion
+  across accounts is out of scope.
+- The EMA threshold's operating point is worse than the static p99 cutoff
+  (F1 ~0.48 vs ~0.66 in evaluation), and live it flags ~8% of trades. A
+  static cutoff cannot adapt to a regime change, though, so the service
+  keeps the EMA.
+- On pool exhaustion (65,536 resting orders per symbol) new resting orders
+  are rejected with `pool_exhausted`. The engine no longer crashes, but those
+  orders are dropped.
 - Engine has no persistence: the order book starts flat on restart.
 - Docker Compose has not been run through a Docker daemon in this change.
   The local pipeline was verified with `scripts/e2e_local.sh`.

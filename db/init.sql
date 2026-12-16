@@ -13,6 +13,13 @@ CREATE TABLE IF NOT EXISTS anomalies (
     created_at   TIMESTAMPTZ      NOT NULL DEFAULT now()
 );
 
+-- Order-level context (added with cancel/modify + trader ids). ALTER ... IF
+-- NOT EXISTS so this file also upgrades an older database when re-run.
+ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS resting_order_id  BIGINT;
+ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS incoming_order_id BIGINT;
+ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS resting_trader    INTEGER;
+ALTER TABLE anomalies ADD COLUMN IF NOT EXISTS incoming_trader   INTEGER;
+
 CREATE INDEX IF NOT EXISTS idx_anomalies_symbol_time
     ON anomalies (symbol, detected_at DESC);
 

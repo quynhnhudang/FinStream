@@ -23,9 +23,16 @@ def test_scaler_round_trip():
     Z = sc.transform(X)
     assert np.allclose(np.median(Z[:, [0, 1, 3]], axis=0), 0, atol=1e-5)
     assert np.allclose(sc.inverse_transform(Z), X, atol=1e-4)
-    assert sc.scale[2] == 1.0
+    assert sc.scale[2] == RobustScaler.MIN_SCALE
     sc2 = RobustScaler.from_dict(sc.to_dict())
     assert np.array_equal(sc2.transform(X), Z)
+
+
+def test_scaler_clips_extremes():
+    sc = RobustScaler().fit(np.random.default_rng(0).normal(size=(200, 2)))
+    Z = sc.transform(np.array([[1e9, -1e9]]))
+    assert Z.tolist() == [[20.0, -20.0]]
+    assert RobustScaler.from_dict(sc.to_dict()).clip == 20.0
 
 
 def test_scaler_rejects_unknown_type():
@@ -95,15 +102,34 @@ def test_one_aggressor_sweep_enters_history_once():
 
 def test_reference_book_price_time_priority_and_cancel():
     b = market_sim.ReferenceBook()
-    b.submit(1, "sell", 10100, 5)
-    b.submit(2, "sell", 10000, 5)
-    b.submit(3, "sell", 10000, 5)
-    assert b.cancel(99) is False             # unknown id: no-op
-    fills = b.submit(4, "buy", 10100, 12)
-    assert [(f[0], f[2], f[3]) for f in fills] == [(2, 10000, 5), (3, 10000, 5), (1, 10100, 2)]
-    assert b.cancel(1) is True
+    b.submit(1, "sell", 10100, 5, trader=1)
+    b.submit(2, "sell", 10000, 5, trader=2)
+    b.submit(3, "sell", 10000, 5, trader=3)
+    assert b.cancel(99) is None              # unknown id: no-op
+    res, fills = b.submit(4, "buy", 10100, 12, trader=4)
+    assert [(f[0], f[2], f[3], f[4]) for f in fills] == [(2, 10000, 5, 2), (3, 10000, 5, 3), (1, 10100, 2, 1)]
+    assert res == {"reject": None, "filled": 12, "resting": 0}
+    assert b.cancel(1)[1] == 3               # 3 left open
     assert b.best_ask() is None
-    assert b.cancel(1) is False
+    assert b.cancel(1) is None
+
+
+def test_order_events_drive_order_features():
+    """Spoofing signature: a trader selling while holding a big resting bid."""
+    fx = FeatureExtractor()
+    i_opp = FEATURE_NAMES.index("inc_opposite_open")
+    i_self = FEATURE_NAMES.index("self_trade")
+    fx.observe({"type": "ack", "id": 1, "symbol": "X", "trader": 7, "side": "buy",
+                "price": 99.0, "quantity": 5000, "timestamp": 0})
+    trade = {"type": "trade", "symbol": "X", "price": 100.0, "quantity": 50, "resting_order_id": 2,
+             "incoming_order_id": 3, "resting_trader": 8, "incoming_trader": 7, "side": "sell",
+             "timestamp": 100}
+    v = fx.extract(trade)
+    assert v[i_opp] > 4 and v[i_self] == 0
+    fx.observe({"type": "cancel", "id": 1, "symbol": "X", "trader": 7, "side": "buy",
+                "remaining": 5000, "timestamp": 200})
+    assert fx.orders.traders[("X", 7)].open_qty == [0, 0]
+    assert fx.extract(dict(trade, resting_trader=7, timestamp=300))[i_self] == 1.0
 
 
 # ---------------------------------------------------------------- regression

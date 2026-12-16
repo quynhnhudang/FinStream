@@ -81,6 +81,15 @@ def test_single_extreme_score_is_winsorized():
     assert ema.mean - before < 0.01
 
 
+def test_fallback_threshold_covers_warmup():
+    ema = EMAThreshold(warmup=30, fallback_threshold=5.0)
+    flags = _feed(ema, [1.0] * 5 + [27.0] + [1.0] * 5)
+    assert flags.tolist() == [False] * 5 + [True] + [False] * 5
+    assert ema.mean < 1.5                      # the flagged point stayed out
+    no_fallback = EMAThreshold(warmup=30)
+    assert not _feed(no_fallback, [1.0] * 5 + [27.0]).any()
+
+
 def test_from_env():
     ema = EMAThreshold.from_env({"EMA_ALPHA": "0.1", "EMA_WARMUP": "5", "EMA_K": "4",
                                  "EMA_ADAPT_AFTER": "7", "EMA_ADAPT_ALPHA": "0.002",

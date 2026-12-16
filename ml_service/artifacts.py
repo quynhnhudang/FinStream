@@ -55,10 +55,12 @@ class Scorer:
     """trade dict -> reconstruction MSE, using the exact transform chain the
     model was trained with."""
 
-    def __init__(self, model, scaler, trained=True):
+    def __init__(self, model, scaler, trained=True, static_cutoff=None):
         self.model = model.eval()
         self.scaler = scaler
         self.trained = trained
+        # p99 of held-out clean MSE; None for an untrained model
+        self.static_cutoff = static_cutoff
         self.extractor = FeatureExtractor()
 
     @classmethod
@@ -66,7 +68,8 @@ class Scorer:
         try:
             model, scaler, meta = load_artifacts(in_dir)
             log.info(f"loaded trained model from {in_dir} (trained_at={meta.get('trained_at')})")
-            return cls(model, scaler, trained=True)
+            return cls(model, scaler, trained=True,
+                       static_cutoff=meta.get("val_mse_percentiles", {}).get("p99"))
         except (FileNotFoundError, ValueError) as e:
             log.warning("=" * 70)
             log.warning(f"NO USABLE TRAINED MODEL in {in_dir}: {e}")

@@ -16,19 +16,34 @@ import market_sim  # noqa: E402
 from features import FeatureExtractor  # noqa: E402
 
 
-def featurize(trades):
-    """Feed trades through a fresh FeatureExtractor in arrival order."""
+def featurize(events):
+    """Feed the engine event stream through a fresh FeatureExtractor in
+    order. Returns (trades, feature matrix) -- one row per trade."""
     fx = FeatureExtractor()
-    return np.stack([fx.extract(t) for t in trades])
+    trades, rows = [], []
+    for ev in events:
+        vec = fx.process(ev)
+        if vec is not None:
+            trades.append(ev)
+            rows.append(vec)
+    return trades, np.stack(rows)
 
 
-def clean_dataset(n_symbols, n_ticks, seed):
-    trades = market_sim.simulate(n_symbols=n_symbols, n_ticks=n_ticks, seed=seed, anomaly_prob=0.0)
-    return trades, featurize(trades)
+# Per-symbol tick interval range used for training AND evaluation, so the
+# model sees both quiet and busy symbols (order-level features decay in
+# wall-clock time, so activity rate matters). Live default is 0.2s.
+TICK_RANGE_S = (0.05, 0.5)
+
+
+def clean_dataset(n_symbols, n_ticks, seed, tick_interval_s=TICK_RANGE_S):
+    events = market_sim.simulate(n_symbols=n_symbols, n_ticks=n_ticks, seed=seed, anomaly_prob=0.0,
+                                 tick_interval_s=tick_interval_s)
+    return featurize(events)
 
 
 def labeled_dataset(n_symbols, n_ticks, seed, anomaly_prob=0.01,
-                    anomaly_types=market_sim.ANOMALY_TYPES):
-    trades = market_sim.simulate(n_symbols=n_symbols, n_ticks=n_ticks, seed=seed,
-                                 anomaly_prob=anomaly_prob, anomaly_types=anomaly_types)
-    return trades, featurize(trades)
+                    anomaly_types=market_sim.ANOMALY_TYPES, tick_interval_s=TICK_RANGE_S):
+    events = market_sim.simulate(n_symbols=n_symbols, n_ticks=n_ticks, seed=seed,
+                                 anomaly_prob=anomaly_prob, anomaly_types=anomaly_types,
+                                 tick_interval_s=tick_interval_s)
+    return featurize(events)

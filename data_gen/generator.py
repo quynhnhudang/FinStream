@@ -1,8 +1,12 @@
 """
 Publishes the simulated order flow (market_sim.OrderFlow) to Redis for the
-C++ engine to match. With INJECT_ANOMALIES on, OrderFlow occasionally emits
-fat-finger, off-market and flash-crash orders so the detector has something
-real to catch.
+C++ engine to match: new / cancel / modify messages from many traders. With
+INJECT_ANOMALIES on, OrderFlow occasionally emits fat-finger, off-market,
+flash-crash, spoofing and wash-trading orders.
+
+Ground truth never goes on the wire. Set LABELS_FILE to write one JSON line
+per injected order ({"id","symbol","trader","anomaly","event"}) for offline
+scoring of the live pipeline (scripts/live_eval.py).
 """
 import os
 import time
@@ -11,7 +15,7 @@ import json
 import logging
 
 import redis
-from market_sim import OrderFlow, make_price_model, ANOMALY_TYPES
+from market_sim import OrderFlow, make_price_model, wire_message, ANOMALY_TYPES
 
 logging.basicConfig(level=logging.INFO, format="[data_gen] %(message)s")
 log = logging.getLogger(__name__)
@@ -23,16 +27,7 @@ TICK_INTERVAL_S = float(os.getenv("TICK_INTERVAL_S", "0.2"))
 INJECT_ANOMALIES = os.getenv("INJECT_ANOMALIES", "true").lower() == "true"
 ANOMALY_PROB = float(os.getenv("ANOMALY_PROB", "0.005"))
 SEED = os.getenv("SEED")
-
-
-def build_order(order_id, symbol, side, price, quantity):
-    return json.dumps({
-        "id": order_id,
-        "symbol": symbol,
-        "side": side,
-        "price": f"{price:.2f}",
-        "quantity": quantity,
-    })
+LABELS_FILE = os.getenv("LABELS_FILE")
 
 
 def main():
@@ -49,18 +44,18 @@ def main():
         for s in SYMBOLS
     }
 
+    labels = open(LABELS_FILE, "a", buffering=1) if LABELS_FILE else None
     while True:
         for symbol in SYMBOLS:
             for m in flows[symbol].step():
-                if m["type"] == "cancel":
-                    # The engine does not support cancels yet, and its parser
-                    # would treat this as a new order -- don't send it.
-                    continue
-                r.publish("orders", build_order(m["id"], symbol, m["side"],
-                                                m["price"], m["quantity"]))
-                if m["anomaly"] and m["anomaly"] != "flash_crash":
-                    log.info(f"injected {m['anomaly']} order: {symbol} {m['side']} "
-                             f"{m['quantity']}@{m['price']:.2f}")
+                if m.get("anomaly"):
+                    if labels:
+                        labels.write(json.dumps({k: m[k] for k in
+                                                 ("id", "symbol", "trader", "anomaly", "event")}) + "\n")
+                    if m["anomaly"] != "flash_crash":
+                        log.info(f"injected {m['anomaly']} order: {symbol} {m['side']} "
+                                 f"{m['quantity']}@{m['price']:.2f} trader={m['trader']}")
+                r.publish("orders", json.dumps(wire_message(m)))
         time.sleep(TICK_INTERVAL_S)
 
 
