@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "feature_names": [
+    "ret_1",
+    "fill_index",
+    "log_qty",
+    "dev_ma_short",
+    "dev_ma_long",
+    "trend",
+    "vol_short",
+    "vol_long",
+    "z_px_short",
+    "z_px_long",
+    "z_ret",
+    "qty_ratio_short",
+    "qty_ratio_long_med",
+    "z_log_qty",
+    "vol_ratio",
+    "sweep_px"
+  ],
+  "trained_at": "2026-12-16T00:27:25+00:00",
+  "train_config": {
+    "symbols": 32,
+    "ticks": 4000,
+    "seed": 7,
+    "val_frac": 0.15,
+    "epochs": 200,
+    "patience": 10,
+    "lr": 0.001,
+    "batch_size": 256,
+    "out": null
+  },
+  "n_train": 174431,
+  "n_val": 30781,
+  "epochs_run": 115,
+  "best_epoch": 104,
+  "best_val_mse": 0.17796947062015533,
+  "val_mse_percentiles": {
+    "p50": 0.08761367946863174,
+    "p90": 0.43815574049949646,
+    "p99": 1.1945653438568116,
+    "p99.9": 2.2727987813950126
+  }
+}

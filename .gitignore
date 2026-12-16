@@ -12,3 +12,4 @@ engine/engine
 .DS_Store
 
 db/pgdata/
+.venv/

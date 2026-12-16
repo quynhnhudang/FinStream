@@ -7,9 +7,9 @@ for the plumbing (Redis + Postgres).
 ```
  data_gen (Python)          engine (C++)              ml_service (Python)          frontend (React)
  jump-diffusion price   →   SPSC queue + pool     →    feature extraction    →     candlesticks
- path -> order flow          + price-time              + autoencoder MSE           + MSE/threshold strip
-    │                        priority matching         + EMA threshold             + anomaly feed
-    │                             │                          │                          ▲
+ path -> order flow          + price-time              + robust scaler             + MSE/threshold strip
+ (market_sim.py)             priority matching         + trained autoencoder       + anomaly feed
+    │                             │                    + EMA threshold                  ▲
     └──────────► Redis "orders" ──┘                          │                          │
                        Redis "trades" ◄──────────────────────┘                          │
                                                              └── WebSocket :8765 ────────┘
@@ -19,16 +19,69 @@ for the plumbing (Redis + Postgres).
 ## Layout
 
 - `engine/` — C++ matching engine. SPSC queue, memory pool, price-time
-  priority order book, a small hand-rolled Redis client (raw RESP over TCP,
-  no hiredis needed for just publish/subscribe).
-- `ml_service/` — autoencoder (16-8-4-2-4-8-16, LeakyReLU) + EMA dynamic
-  threshold + feature extraction + WebSocket server + Postgres logging.
-- `data_gen/` — Merton jump-diffusion price simulator, publishes order flow
-  to Redis, can inject fat-finger orders for testing the detector.
+  priority order book, a small hand-rolled Redis client (raw RESP over TCP).
+- `data_gen/` — `market_sim.py` is the single source of simulated order flow:
+  Merton jump-diffusion fair value → maker/taker orders, labeled anomaly
+  injection (fat-finger, off-market, flash-crash), and a pure-Python reference
+  matcher with the engine's semantics. `generator.py` publishes that flow to
+  Redis; the training scripts use the same module offline.
+- `ml_service/`
+  - `features.py` — 16 scale-free features per trade (log returns, robust
+    z-scores, sweep depth), windowed per aggressor order (see below).
+  - `scaler.py` — robust (median/IQR) scaler, JSON-serializable.
+  - `autoencoder.py` — 16-8-4-2-4-8-16 autoencoder + EMA dynamic threshold.
+  - `artifacts.py` — save/load the model bundle; `Scorer` is the one scoring
+    path (features → scaler → MSE) shared by the service and the evaluation.
+  - `train.py`, `evaluate.py`, `dataset.py` — offline training/evaluation.
+  - `artifacts/` — the committed trained bundle (`model.pt`, `scaler.json`,
+    `metadata.json`).
+  - `service.py` — Redis subscriber → scoring → WebSocket broadcast →
+    Postgres logging.
 - `frontend/` — React dashboard, canvas-rendered candles + volume + an
   MSE/threshold strip, WebSocket client with throttled updates.
 - `db/init.sql` — Postgres schema for the anomaly log.
-- `docker-compose.yml` + per-service Dockerfiles.
+- `scripts/e2e_local.sh` — local end-to-end smoke test (no Docker).
+- `docs/evaluation.md` — detector evaluation (generated).
+
+## Model: training and evaluation
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+  -r ml_service/requirements.txt -r ml_service/requirements-dev.txt
+
+.venv/bin/python ml_service/train.py      # ~45s on an M-series laptop
+.venv/bin/python ml_service/evaluate.py   # ~60s; writes docs/evaluation.md + docs/pr_curves.png
+```
+
+`train.py` simulates 32 symbols x 4000 ticks of clean flow (~205k trades),
+splits it time-ordered 85/15, fits the scaler on the training part only,
+trains with Adam + early stopping on validation MSE (fixed seeds), and
+writes `ml_service/artifacts/`. The service loads that bundle at startup; if
+it is missing or doesn't match the current feature list, it logs a loud
+warning and runs with random weights (every broadcast message carries
+`model_trained: true|false`).
+
+`evaluate.py` injects anomalies into fresh simulated streams (3 seeds) and
+compares the autoencoder (with the EMA threshold and with a static p99
+cutoff) against a random-weights autoencoder, a rolling z-score, an
+IsolationForest and a "scaled L2 distance" baseline. Results:
+[docs/evaluation.md](docs/evaluation.md). Headline (see that file for the
+current numbers): the trained model's PR-AUC is clearly above the
+rolling z-score and above the untrained model, but only marginally above
+IsolationForest and the scaled-L2 baseline. Most of the detection power
+comes from the feature design and robust scaling, not from the autoencoder
+itself.
+
+Feature design choices that mattered (each found by diagnosing a failure in
+evaluation, not by tuning on the test set):
+- **Scale-free features.** Raw price/moving averages tied the model to price
+  levels; replaced by log returns and ratios.
+- **History per aggressor order, not per fill.** One order sweeping 200
+  resting orders prints 200 fills. Windowed per fill, that flooded the
+  history and made the normal trades afterwards look anomalous.
+- **Median/MAD instead of mean/std** in the windows. One off-market print
+  otherwise inflates "volatility" for the next 300 orders.
 
 ## Running it
 
@@ -39,44 +92,63 @@ docker compose up --build
 Dashboard at http://localhost:3000, ML service WebSocket at :8765, Postgres
 at :5432, Redis at :6379.
 
-Without Docker:
+Without Docker (macOS/Linux):
 ```bash
 redis-server --daemonize yes --port 6379
-
 # create a `finstream` db, run db/init.sql against it
 
-cd engine && g++ -std=c++17 -O2 -pthread main.cpp -o engine
+cd engine && c++ -std=c++17 -O2 -pthread main.cpp -o engine
 REDIS_HOST=127.0.0.1 REDIS_PORT=6379 ./engine
 
-cd ml_service && pip install -r requirements.txt
+cd ml_service
 REDIS_HOST=127.0.0.1 REDIS_PORT=6379 WS_PORT=8765 \
   DATABASE_URL=postgresql://user:pass@localhost:5432/finstream \
-  python3 service.py
+  ../.venv/bin/python service.py
 
-cd data_gen && pip install redis numpy
-REDIS_HOST=127.0.0.1 REDIS_PORT=6379 SYMBOLS=AAPL,MSFT,TSLA python3 generator.py
+cd data_gen
+REDIS_HOST=127.0.0.1 REDIS_PORT=6379 SYMBOLS=AAPL,MSFT,TSLA ../.venv/bin/python generator.py
 
 cd frontend && npm install && npm run dev
 ```
 
-Tests:
+Or run the whole backend once, on spare ports, with a check at the end:
 ```bash
-cd engine && g++ -std=c++17 -O2 -pthread test_orderbook.cpp -o test_orderbook && ./test_orderbook
-cd ml_service && python3 test_autoencoder.py
+scripts/e2e_local.sh    # starts its own redis :6390 + postgres :5440, ~45s
+```
+
+Generator env: `SYMBOLS`, `TICK_INTERVAL_S` (0.2), `INJECT_ANOMALIES`
+(true), `ANOMALY_PROB` (0.005 per symbol per tick; it was 0.03, at which
+~70% of trades involve an injected order and the feed is all alarms),
+`SEED`.
+
+## Tests
+
+```bash
+cd engine && c++ -std=c++17 -O2 -pthread test_orderbook.cpp -o /tmp/test_orderbook && /tmp/test_orderbook
+cd ml_service && ../.venv/bin/python -m pytest -q
 cd frontend && npm install && npx vitest run
 ```
 
-## Notes
+## Limitations
 
-- The autoencoder ships randomly initialized. It still gives a usable
-  relative-anomaly signal since the EMA baseline adapts to whatever "normal"
-  looks like in your data, but for anything real you'd want to train it on
-  historical trades first and load the weights in `service.py`.
-- The EMA threshold only updates its baseline on points classified as
-  normal — otherwise a run of anomalies drags the mean up until the
-  detector stops flagging them.
-- Engine has no persistence — order book starts flat on restart. A real
-  system would snapshot/replay from a sequence log.
-- Docker Compose file is written and reviewed carefully but not run through
-  an actual Docker daemon in this environment. Everything it packages was
-  tested by running the components directly.
+- All data is synthetic. Evaluation numbers measure separation of *these*
+  injected anomalies from *this* simulator's normal flow, not real markets.
+- Anomaly labels are "trade involves an injected order", so some labeled
+  trades are indistinguishable at the trade level (e.g. the first fill of an
+  off-market order prints at the resting order's normal price). The
+  evaluation also reports per-event recall for this reason.
+- Features only see executed trades: no cancels, no trader identity.
+  Spoofing and wash trading can't be detected yet.
+- The engine does not support cancels yet, so the live generator drops the
+  cancel messages the simulator emits for injected orders. Live, an injected
+  order's remainder stays on the book until it is consumed, unlike in the
+  training/evaluation simulation.
+- Maker leftovers are never cancelled either, so the engine's book grows
+  without bound. Each symbol's pool holds 65,536 resting orders; when it is
+  exhausted the engine throws and terminates.
+- The EMA threshold never adapts on flagged points, so a permanent regime
+  change causes endless alarms. In evaluation, its operating point is worse
+  than a static p99 cutoff.
+- Engine has no persistence: the order book starts flat on restart.
+- Docker Compose has not been run through a Docker daemon in this change.
+  The local pipeline was verified with `scripts/e2e_local.sh`.

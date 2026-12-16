@@ -9,11 +9,10 @@ import os
 import logging
 
 import redis
-import torch
 import websockets
 
-from autoencoder import TradeAutoencoder, EMAThreshold, INPUT_FEATURES
-from features import FeatureExtractor
+from artifacts import DEFAULT_DIR, Scorer
+from autoencoder import EMAThreshold
 
 try:
     import asyncpg
@@ -27,6 +26,7 @@ REDIS_HOST = os.getenv("REDIS_HOST", "127.0.0.1")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 WS_PORT = int(os.getenv("WS_PORT", "8765"))
 DATABASE_URL = os.getenv("DATABASE_URL")
+ARTIFACT_DIR = os.getenv("ARTIFACT_DIR", DEFAULT_DIR)
 
 CONNECTED_CLIENTS = set()
 
@@ -68,7 +68,7 @@ async def log_anomaly_to_db(pool, trade, mse, threshold):
         )
 
 
-async def redis_consumer_loop(model, extractor, thresholds, db_pool, loop):
+async def redis_consumer_loop(scorer, thresholds, db_pool, loop):
     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
     pubsub = r.pubsub()
     pubsub.subscribe("trades")
@@ -87,11 +87,7 @@ async def redis_consumer_loop(model, extractor, thresholds, db_pool, loop):
             continue
 
         symbol = trade["symbol"]
-        vec = extractor.extract(trade)
-        x = torch.tensor(vec, dtype=torch.float32).unsqueeze(0)
-
-        with torch.no_grad():
-            mse = model.reconstruction_error(x).item()
+        mse = scorer.score(trade)  # features -> trained scaler -> autoencoder MSE
 
         ema = thresholds[symbol]
         is_anomaly, threshold = ema.update_and_check(mse)
@@ -105,6 +101,7 @@ async def redis_consumer_loop(model, extractor, thresholds, db_pool, loop):
             "mse": mse,
             "threshold": None if threshold == float("inf") else threshold,
             "is_anomaly": is_anomaly,
+            "model_trained": scorer.trained,
         })
 
         if is_anomaly:
@@ -113,11 +110,9 @@ async def redis_consumer_loop(model, extractor, thresholds, db_pool, loop):
 
 
 async def main():
-    # NOTE: random init -- for real use, train on historical trades first
-    # and load the weights here instead.
-    model = TradeAutoencoder(INPUT_FEATURES)
-    model.eval()
-    extractor = FeatureExtractor()
+    # Loads model + scaler from ARTIFACT_DIR; logs a loud warning and falls
+    # back to random weights if they are missing or stale.
+    scorer = Scorer.from_artifacts(ARTIFACT_DIR)
 
     class DefaultThresholds(dict):
         def __missing__(self, key):
@@ -138,7 +133,7 @@ async def main():
     await websockets.serve(ws_handler, "0.0.0.0", WS_PORT)
     log.info(f"WebSocket server listening on :{WS_PORT}")
 
-    await redis_consumer_loop(model, extractor, thresholds, db_pool, loop)
+    await redis_consumer_loop(scorer, thresholds, db_pool, loop)
 
 
 if __name__ == "__main__":

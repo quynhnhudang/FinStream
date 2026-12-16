@@ -67,7 +67,7 @@ services:
       SYMBOLS: "AAPL,MSFT,TSLA"
       TICK_INTERVAL_S: "0.2"
       INJECT_ANOMALIES: "true"
-      ANOMALY_PROB: "0.03"
+      ANOMALY_PROB: "0.005"
     restart: unless-stopped
 
   frontend:

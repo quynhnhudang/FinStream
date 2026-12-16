@@ -1,7 +1,8 @@
 """
-Walks a jump-diffusion price path and publishes buy/sell orders to Redis
-for the C++ engine to match. Occasionally throws in a fat-finger-sized
-order so the anomaly detector has something real to catch.
+Publishes the simulated order flow (market_sim.OrderFlow) to Redis for the
+C++ engine to match. With INJECT_ANOMALIES on, OrderFlow occasionally emits
+fat-finger, off-market and flash-crash orders so the detector has something
+real to catch.
 """
 import os
 import time
@@ -10,7 +11,7 @@ import json
 import logging
 
 import redis
-from jump_diffusion import MertonJumpDiffusion
+from market_sim import OrderFlow, make_price_model, ANOMALY_TYPES
 
 logging.basicConfig(level=logging.INFO, format="[data_gen] %(message)s")
 log = logging.getLogger(__name__)
@@ -20,7 +21,8 @@ REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 SYMBOLS = os.getenv("SYMBOLS", "AAPL,MSFT,TSLA").split(",")
 TICK_INTERVAL_S = float(os.getenv("TICK_INTERVAL_S", "0.2"))
 INJECT_ANOMALIES = os.getenv("INJECT_ANOMALIES", "true").lower() == "true"
-ANOMALY_PROB = float(os.getenv("ANOMALY_PROB", "0.03"))
+ANOMALY_PROB = float(os.getenv("ANOMALY_PROB", "0.005"))
+SEED = os.getenv("SEED")
 
 
 def build_order(order_id, symbol, side, price, quantity):
@@ -37,48 +39,28 @@ def main():
     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
     log.info(f"connected to redis at {REDIS_HOST}:{REDIS_PORT}, symbols={SYMBOLS}")
 
-    models = {
-        s: MertonJumpDiffusion(s0=random.uniform(50, 400), mu=0.05, sigma=0.25,
-                                jump_intensity=15.0, jump_mean=-0.01, jump_std=0.03,
-                                seed=hash(s) & 0xFFFF)
+    rng = random.Random(int(SEED) if SEED else None)
+    counter = iter(range(1, 1 << 62))
+    flows = {
+        s: OrderFlow(s, make_price_model(rng), random.Random(rng.randrange(1 << 31)),
+                     next_id=lambda: next(counter),
+                     anomaly_prob=ANOMALY_PROB if INJECT_ANOMALIES else 0.0,
+                     anomaly_types=ANOMALY_TYPES, tick_interval_s=TICK_INTERVAL_S)
         for s in SYMBOLS
     }
 
-    order_id = 1
-    dt = TICK_INTERVAL_S / (252 * 6.5 * 3600)
-
     while True:
         for symbol in SYMBOLS:
-            fair_price = models[symbol].step(dt=dt)
-
-            if INJECT_ANOMALIES and random.random() < ANOMALY_PROB:
-                qty = random.randint(5000, 20000)
-                price = fair_price * random.choice([0.85, 1.15])
-                side = random.choice(["buy", "sell"])
-                r.publish("orders", build_order(order_id, symbol, side, price, qty))
-                order_id += 1
-                log.info(f"injected anomalous order: {symbol} {side} {qty}@{price:.2f}")
-                continue
-
-            spread = max(fair_price * 0.0005, 0.01)
-            bid = round(fair_price - spread, 2)
-            ask = round(fair_price + spread, 2)
-            maker_qty = random.randint(10, 100)
-            taker_qty = random.randint(1, maker_qty)
-
-            # rest one side, then cross it with a taker order -- two-sided
-            # quotes that never cross would just sit on the book forever.
-            if random.random() < 0.5:
-                r.publish("orders", build_order(order_id, symbol, "sell", ask, maker_qty))
-                order_id += 1
-                r.publish("orders", build_order(order_id, symbol, "buy", ask, taker_qty))
-                order_id += 1
-            else:
-                r.publish("orders", build_order(order_id, symbol, "buy", bid, maker_qty))
-                order_id += 1
-                r.publish("orders", build_order(order_id, symbol, "sell", bid, taker_qty))
-                order_id += 1
-
+            for m in flows[symbol].step():
+                if m["type"] == "cancel":
+                    # The engine does not support cancels yet, and its parser
+                    # would treat this as a new order -- don't send it.
+                    continue
+                r.publish("orders", build_order(m["id"], symbol, m["side"],
+                                                m["price"], m["quantity"]))
+                if m["anomaly"] and m["anomaly"] != "flash_crash":
+                    log.info(f"injected {m['anomaly']} order: {symbol} {m['side']} "
+                             f"{m['quantity']}@{m['price']:.2f}")
         time.sleep(TICK_INTERVAL_S)
 
 
