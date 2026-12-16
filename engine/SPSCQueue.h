@@ -28,6 +28,12 @@ public:
         return item;
     }
 
+    // Approximate number of queued items (exact when called from either the
+    // producer or consumer thread while the other is idle). For metrics.
+    size_t size() const {
+        return (head_.load(std::memory_order_acquire) - tail_.load(std::memory_order_acquire)) & mask_;
+    }
+
     bool empty() const {
         return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire);
     }

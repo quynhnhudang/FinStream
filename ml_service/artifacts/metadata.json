@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "feature_names": [
+    "ret_1",
+    "fill_index",
+    "log_qty",
+    "dev_ma_short",
+    "dev_ma_long",
+    "trend",
+    "vol_short",
+    "vol_long",
+    "z_px_short",
+    "z_px_long",
+    "z_ret",
+    "qty_ratio_short",
+    "qty_ratio_long_med",
+    "z_log_qty",
+    "vol_ratio",
+    "sweep_px",
+    "self_trade",
+    "resting_age",
+    "inc_cancel_ratio",
+    "inc_order_to_trade",
+    "rest_cancel_ratio",
+    "rest_order_to_trade",
+    "inc_opposite_open",
+    "rest_opposite_open"
+  ],
+  "trained_at": "2026-12-16T01:32:20+00:00",
+  "train_config": {
+    "symbols": 32,
+    "ticks": 4000,
+    "seed": 7,
+    "val_frac": 0.15,
+    "epochs": 200,
+    "patience": 10,
+    "lr": 0.001,
+    "batch_size": 256,
+    "out": null
+  },
+  "n_train": 153039,
+  "n_val": 21748,
+  "val_symbols": [
+    "SYM28",
+    "SYM29",
+    "SYM30",
+    "SYM31"
+  ],
+  "epochs_run": 135,
+  "best_epoch": 124,
+  "best_val_mse": 0.29206204414367676,
+  "val_mse_percentiles": {
+    "p50": 0.21972359716892242,
+    "p90": 0.5054136037826538,
+    "p99": 1.461139616966245,
+    "p99.9": 3.9082541639805255
+  }
+}

@@ -12,3 +12,8 @@ engine/engine
 .DS_Store
 
 db/pgdata/
+.venv/
+
+test-results/
+playwright-report/
+dist-live/

@@ -1,10 +1,10 @@
 #pragma once
 #include <vector>
 #include <cstddef>
-#include <stdexcept>
 
 // Fixed-size object pool. Grabs a block up front so the hot path never
-// touches new/delete.
+// touches new/delete. acquire() returns nullptr when exhausted -- callers
+// must reject the work rather than crash.
 template <typename T, size_t PoolSize>
 class MemoryPool {
 public:
@@ -16,7 +16,7 @@ public:
     }
 
     T* acquire() {
-        if (freeList_.empty()) throw std::runtime_error("MemoryPool exhausted");
+        if (freeList_.empty()) return nullptr;
         size_t idx = freeList_.back();
         freeList_.pop_back();
         return &storage_[idx];

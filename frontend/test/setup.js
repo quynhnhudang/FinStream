@@ -12,6 +12,7 @@ function makeMockCtx() {
     stroke: noop,
     fill: noop,
     fillRect: noop,
+    strokeRect: noop,
     fillText: noop,
     arc: noop,
     closePath: noop,

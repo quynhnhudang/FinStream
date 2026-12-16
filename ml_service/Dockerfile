@@ -7,6 +7,6 @@ RUN pip install --no-cache-dir \
 COPY . .
 ENV REDIS_HOST=redis
 ENV REDIS_PORT=6379
-ENV WS_PORT=8765
-EXPOSE 8765
+ENV WS_PORT=8765 HTTP_PORT=8080
+EXPOSE 8765 8080
 CMD ["python3", "-u", "service.py"]
